@@ -270,8 +270,8 @@ def main() -> None:
         raise SystemExit(f"region_code should be gone: {names}")
     if "note" in names:
         raise SystemExit(f"note should be dropped: {names}")
-    if "price_string" in names:
-        raise SystemExit(f"price_string should be merged away: {names}")
+    if "price_string" not in names:
+        raise SystemExit(f"price_string should remain after fail-closed merge: {names}")
     if "price" not in names:
         raise SystemExit(f"price missing: {names}")
     geofence_src = "detail_record_geofence_id"

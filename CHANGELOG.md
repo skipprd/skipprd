@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- MySQL CDC e2e waits until `mysql` accepts `SELECT 1`. `mysqladmin ping` can succeed before root SQL auth is ready.
+- DynamoDB CDC e2e treats DuckDB Iceberg `event_ts` timestamps as the same instant as the source epoch seconds.
+- Schema ALTER e2e `price_string` is a non-numeric JSON string so MERGE string→long fail-closed is typed as String (digit strings discover as Integer).
+
 ## [16.0.11] - 2026-11-22
 
 ### Changed

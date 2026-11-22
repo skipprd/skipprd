@@ -317,6 +317,8 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("DELETE FROM orders WHERE id = 2", mysql_cdc)
         self.assertIn("-p 3307:3306", mysql_cdc)
         self.assertIn("skippr-plugin-data-source-mysql", mysql_cdc)
+        self.assertIn("mysql -uroot -pmysql -e 'SELECT 1'", mysql_cdc)
+        self.assertNotIn("mysqladmin ping", mysql_cdc)
         self.assertIn("snapshot_then_cdc", mysql_cdc_yml)
         self.assertIn("business_key_columns:\n        - id", mysql_cdc_yml)
         postgres_cdc_job = text.split("\n  e2e_postgres_cdc:", 1)[1].split(
@@ -451,6 +453,44 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("skipprd-macos_arm64.tar.gz", publish)
         self.assertIn("gh release", publish)
         self.assertIn("secrets.GITHUB_TOKEN", publish)
+
+    def test_dynamodb_cdc_event_ts_matches_epoch_or_utc_timestamp(self) -> None:
+        import sys
+
+        sys.path.insert(
+            0, str(ROOT / ".github" / "actions" / "e2e" / "dynamodb_cdc_local")
+        )
+        from event_ts import event_ts_equals_epoch
+
+        epoch = 1_700_172_800
+        self.assertTrue(event_ts_equals_epoch(str(epoch), epoch))
+        self.assertTrue(event_ts_equals_epoch("'2023-11-16 22:13:20'", epoch))
+        self.assertTrue(event_ts_equals_epoch("2023-11-16 22:13:20", epoch))
+        self.assertFalse(event_ts_equals_epoch("2023-11-16 22:13:21", epoch))
+        run_py = (
+            ROOT / ".github" / "actions" / "e2e" / "dynamodb_cdc_local" / "run.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("event_ts_equals_epoch", run_py)
+        self.assertNotIn("event_ts != str(EVENT_TS_STREAM_UPDATE)", run_py)
+
+    def test_schema_alter_e2e_merge_string_stays_string_after_discover(self) -> None:
+        wave1 = (
+            ROOT
+            / ".github"
+            / "actions"
+            / "e2e"
+            / "s3_skipprlake_alter"
+            / "testdata"
+            / "wave1.jsonl"
+        ).read_text(encoding="utf-8")
+        self.assertRegex(wave1, r'"price_string"\s*:\s*"[^0-9"]+"')
+        self.assertNotRegex(wave1, r'"price_string"\s*:\s*"\d+"')
+        alter_matrix = (
+            ROOT / ".github" / "actions" / "e2e" / "s3_skipprlake_alter" / "run_matrix.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("fail_closed_merge_string_into_long", alter_matrix)
+        self.assertIn("price_string should remain", alter_matrix)
+        self.assertNotIn("price_string should be merged away", alter_matrix)
 
     def test_composite_action_yaml_root_keys_only(self) -> None:
         allowed = {"name", "description", "inputs", "runs"}

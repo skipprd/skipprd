@@ -22,6 +22,7 @@ from botocore.exceptions import ClientError
 
 ACTION = Path(__file__).resolve().parent
 REPO = ACTION.parents[3]
+sys.path.insert(0, str(ACTION))
 sys.path.insert(0, str(REPO / "tests"))
 sys.path.insert(0, str(REPO / "tests" / "perf"))
 
@@ -31,6 +32,7 @@ from ddb_cdc import (  # noqa: E402
     wait_iceberg_snapshot_row_count,
 )
 from e2e_support import dynamodb_local as ddb_local  # noqa: E402
+from event_ts import event_ts_equals_epoch  # noqa: E402
 DDB_PORT = 18013
 DDB_ENDPOINT = f"http://127.0.0.1:{DDB_PORT}"
 SOURCE_TABLE = "skippr_dynamo_cdc"
@@ -470,7 +472,7 @@ def run_skipprlake(work: Path) -> None:
     assert_hex_token(token)
     if token == "0" * len(token):
         fail("winning SkipprLake token is still the snapshot zeros")
-    if event_ts != str(EVENT_TS_STREAM_UPDATE):
+    if not event_ts_equals_epoch(event_ts, EVENT_TS_STREAM_UPDATE):
         fail(f"SkipprLake event_ts={event_ts!r}, want {EVENT_TS_STREAM_UPDATE}")
     if name != "alpha-prime":
         fail(f"SkipprLake name={name!r}")
