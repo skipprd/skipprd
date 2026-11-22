@@ -84,7 +84,6 @@ ROOT_KEYS = {
     "data_sources",
     "data_sinks",
     "deadletter_sinks",
-    "schema_sinks",
     "dbt",
     "vector_sources",
 }
@@ -105,6 +104,13 @@ CONFIG_YAML_BLOCKS = list(_config_yaml_blocks())
 
 def test_docs_have_config_yaml_blocks():
     assert len(CONFIG_YAML_BLOCKS) > 10
+
+
+def test_doc_config_yaml_has_no_deleted_schema_sinks():
+    assert "schema_sinks" not in ROOT_KEYS
+    for path in DOCS:
+        for match in YAML_BLOCK.finditer(path.read_text(encoding="utf-8")):
+            assert "schema_sinks:" not in match.group(1), path
 
 
 @pytest.mark.parametrize("code", CONFIG_YAML_BLOCKS)

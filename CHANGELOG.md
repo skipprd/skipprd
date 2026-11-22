@@ -12,6 +12,10 @@ All notable changes to this project will be documented in this file.
 - Anonymous usage rollups identify a host `deployment_id` in `~/.skippr/deployment_id` (one machine, many pipelines). `install` is the method (`brew`, `github`, `install.sh`, `pip`, `cargo`, `docker`, `other`). CI still posts, tagged `origin=ci`. Opt out with `SKIPPR_TELEMETRY=0` or `skippr.telemetry: false`.
 - Flush compact width is leftover cores (or the whole machine when ingest is idle, Drain, or `--once`) on that tick. Dest upload/multipart stay at cap while ingest is busy. A full COPY queue is not ingest pressure. RSS / run-queue / S3-retry still half the current budget; leftover occupancy is not CPU saturation.
 
+### Fixed
+
+- Warehouse-sinks cutover YAML examples no longer include deleted `schema_sinks`; `Config.load` on those docs matches dest schema as the data plugin.
+
 ## [16.0.10] - 2026-11-20
 
 ### Changed

@@ -551,19 +551,6 @@ data_sinks:
         access_key_id: ${OBJECTS_ACCESS_KEY_ID}
         secret_access_key: ${OBJECTS_SECRET_ACCESS_KEY}
         path_style: true
-schema_sinks:
-  lake_schema:
-    SkipprLake:
-      warehouse: s3://my-lake/
-      catalog_table: my-lake-catalog
-      region: us-east-1
-      table_namespace: bronze
-      object_store:
-        type: r2
-        endpoint: ${OBJECTS_S3_ENDPOINT}
-        access_key_id: ${OBJECTS_ACCESS_KEY_ID}
-        secret_access_key: ${OBJECTS_SECRET_ACCESS_KEY}
-        path_style: true
 ```
 
 Removed keys: `catalog` block and `catalog.type`, `table_prefix`, `table_location_prefix`, `properties`, `format` (always Parquet), `query_engine`. Table naming is always `namespace` (no prefix); `catalog_table_to_namespace` in `tables.rs` loses its `prefix` parameter.
@@ -736,13 +723,6 @@ data_sinks:
       athena_workgroup_name: primary
       athena_results_s3_bucket: my-athena-results
       region: us-east-1
-schema_sinks:
-  catalog:
-    AthenaIceberg:
-      warehouse: s3://my-bucket/warehouse/
-      glue_database_name: analytics
-      athena_workgroup_name: primary
-      athena_results_s3_bucket: my-athena-results
 ```
 
 ### W4.3 Plugin body
