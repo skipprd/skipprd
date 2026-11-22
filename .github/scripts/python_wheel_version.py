@@ -4,8 +4,9 @@
 CI stamps pyproject.toml (PEP 440) and python/Cargo.toml (engine tag) from
 GITHUB_REF_NAME before maturin. Production x.y.z → skippr==x.y.z. Beta
 x.y.z-beta-N → pyproject x.y.zbN, cargo x.y.z-beta-N (Cargo rejects xbN).
-Moving a production tag whose filenames already exist stamps a PEP 427
-build number. Committed pyproject stays a dummy x.y.z.
+Tag 16.0.10 must produce skippr-16.0.10-…, never skippr-16.0.0-10-… as
+public 16.0.0. Already-published filenames are skipped; bump the engine
+patch to publish again. Committed pyproject stays a dummy x.y.z.
 """
 
 from __future__ import annotations
@@ -24,9 +25,14 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 from engine_tag import is_beta_engine_tag, is_engine_tag, pep440_version
+from set_root_package_version import (
+    replace_lockfile_package_version,
+    replace_manifest_package_version,
+)
 
 PYPROJECT = ROOT / "pyproject.toml"
 PYTHON_CARGO = ROOT / "python" / "Cargo.toml"
+CARGO_LOCK = ROOT / "Cargo.lock"
 PYPI_PROJECT = "skippr"
 VERSION_RE = re.compile(r'(?m)^version\s*=\s*"([^"]+)"')
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
@@ -70,6 +76,7 @@ def stamp_python_package_version(
     tag: str,
     pyproject: Path = PYPROJECT,
     cargo: Path = PYTHON_CARGO,
+    lock: Path | None = None,
 ) -> None:
     """Stamp pyproject with PEP 440 and python/Cargo.toml with the engine tag."""
     if not is_engine_tag(tag):
@@ -78,7 +85,10 @@ def stamp_python_package_version(
     if not PEP440_RE.fullmatch(py_version):
         raise SystemExit(f"python version must be x.y.z or x.y.zbN, got: {py_version}")
     _replace_first_version(pyproject, py_version)
-    _replace_first_version(cargo, tag)
+    replace_manifest_package_version(cargo, "skipprd-python", tag)
+    stamp_lock = CARGO_LOCK if lock is None and cargo.resolve() == PYTHON_CARGO.resolve() else lock
+    if stamp_lock is not None and stamp_lock.is_file():
+        replace_lockfile_package_version(stamp_lock, "skipprd-python", tag)
 
 
 def python_version_for_tag(tag: str, pyproject: Path = PYPROJECT, cargo: Path = PYTHON_CARGO) -> str:
@@ -92,11 +102,12 @@ def prepare_ci_package_versions(
     ref_name: str | None = None,
     pyproject: Path = PYPROJECT,
     cargo: Path = PYTHON_CARGO,
+    lock: Path | None = None,
 ) -> str:
     """Return the skipprd host stamp. Engine tags also stamp the skippr wheel semver."""
     tag = (ref_name if ref_name is not None else os.environ.get("GITHUB_REF_NAME", "")).strip()
     if is_engine_tag(tag):
-        stamp_python_package_version(tag, pyproject=pyproject, cargo=cargo)
+        stamp_python_package_version(tag, pyproject=pyproject, cargo=cargo, lock=lock)
         return tag
     return python_semver(pyproject=pyproject, cargo=cargo)
 
@@ -147,61 +158,33 @@ def parse_wheel_name(filename: str) -> re.Match[str] | None:
     return WHEEL_NAME_RE.fullmatch(filename)
 
 
-def next_build_number(published: set[str], version: str) -> int:
-    builds = [0]
-    for name in published:
-        match = parse_wheel_name(name)
-        if match is None or match.group("version") != version:
-            continue
-        build = match.group("build")
-        if build is None:
-            continue
-        try:
-            builds.append(int(build.split(".", 1)[0]))
-        except ValueError:
-            continue
-    return max(builds) + 1
-
-
-def with_build_tag(filename: str, build: int) -> str:
-    match = parse_wheel_name(filename)
-    if match is None:
-        raise ValueError(f"not a skippr wheel filename: {filename}")
-    return f"skippr-{match.group('version')}-{build}-{match.group('tags')}.whl"
+def require_wheels_match_version(dist: Path, version: str) -> None:
+    """Fail closed if a local wheel is not skippr==<git tag> (no PEP 427 dummy builds)."""
+    wheels = local_wheels(dist)
+    if not wheels:
+        raise SystemExit(f"no skippr wheels under {dist}")
+    for path in wheels:
+        match = parse_wheel_name(path.name)
+        if match is None:
+            raise SystemExit(f"not a skippr wheel filename: {path.name}")
+        if match.group("build"):
+            raise SystemExit(
+                f"PEP 427 build tags are illegal: {path.name} (git tag must be the wheel version, not {version} as a build on {match.group('version')})"
+            )
+        if match.group("version") != version:
+            raise SystemExit(
+                f"{path.name} version {match.group('version')} must equal git tag PEP 440 {version}"
+            )
 
 
 def wheels_to_publish(
     dist: Path,
     published: set[str] | None,
     version: str,
-    *,
-    allow_rebuild_stamp: bool,
 ) -> list[Path]:
-    """Production may stamp a PEP 427 build tag. Beta versions are unique; never stamp."""
-    if allow_rebuild_stamp:
-        return stamp_rebuild_wheels(dist, published, version)
+    """Upload missing platforms. Never rename a dummy 16.0.0 wheel into 16.0.0-N."""
+    require_wheels_match_version(dist, version)
     return unpublished_wheels(dist, published)
-
-
-def stamp_rebuild_wheels(
-    dist: Path, published: set[str] | None, version: str
-) -> list[Path]:
-    """Keep missing-platform uploads; stamp a PEP 427 build tag when clobbering."""
-    wheels = local_wheels(dist)
-    if published is None:
-        return wheels
-    missing = unpublished_wheels(dist, published)
-    if missing:
-        return missing
-    if not wheels:
-        return []
-    build = next_build_number(published, version)
-    stamped: list[Path] = []
-    for path in wheels:
-        dest = path.with_name(with_build_tag(path.name, build))
-        path.rename(dest)
-        stamped.append(dest)
-    return stamped
 
 
 def prune_published_wheels(dist: Path, unpublished: list[Path]) -> None:
@@ -237,13 +220,9 @@ def main() -> None:
         print(version)
         return
     dist = wheel_dist_dir()
+    require_wheels_match_version(dist, version)
     published = pypi_filenames(version)
-    missing = wheels_to_publish(
-        dist,
-        published,
-        version,
-        allow_rebuild_stamp=not is_beta_engine_tag(tag),
-    )
+    missing = wheels_to_publish(dist, published, version)
     prune_published_wheels(dist, missing)
     needed = should_publish(version, unpublished=missing)
     output = os.environ.get("GITHUB_OUTPUT")

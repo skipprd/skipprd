@@ -159,6 +159,8 @@ class PythonBindingsCiTests(unittest.TestCase):
         self.assertIn("prepare_ci_package_versions()", script)
         self.assertNotIn("python_semver()", script)
         self.assertIn('--workspace "$ROOT"', script)
+        self.assertIn("require_wheels_match_version", script)
+        self.assertLess(maturin, script.index("require_wheels_match_version"))
 
     def test_release_profile_strips_debug_so_pypi_fits(self):
         text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
@@ -215,6 +217,8 @@ class PythonBindingsCiTests(unittest.TestCase):
         agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("`0.0.0`", agents)
         self.assertNotIn("`v0.0.0`", agents)
+        self.assertNotIn("PEP 427", agents)
+        self.assertIn("`skippr==<tag>`", agents)
         publish = text.split("python-publish:", 1)[1]
         self.assertNotIn("environment:", publish)
         self.assertIn("attestations: false", publish)
@@ -270,6 +274,9 @@ class PythonBindingsCiTests(unittest.TestCase):
         self.assertIn("stamps the `skippr` wheel from the unprefixed engine tag", text)
         self.assertIn("the engine tag in `python/Cargo.toml`", text)
         self.assertNotIn("Bump `pyproject.toml` and `python/Cargo.toml` together, then tag", text)
+        self.assertNotIn("PEP 427", text)
+        self.assertIn("skippr-16.0.10-", text)
+        self.assertIn("never `skippr-16.0.0-10-", text)
 
     def test_install_docs_pin_unprefixed_engine_version(self):
         install = (ROOT / "docs" / "docs" / "getting-started" / "install.md").read_text(
@@ -290,6 +297,7 @@ class PythonBindingsCiTests(unittest.TestCase):
         self.assertIn("unprefixed semver", action)
         self.assertIn('echo "SKIPPR_CLI_VERSION=$version" >> "$GITHUB_ENV"', action)
         self.assertNotIn('export SKIPPR_CLI_VERSION="${GITHUB_REF_NAME}"', action)
+        self.assertIn("must equal git tag", action)
 
     def test_pyproject_declares_license_and_readme(self):
         text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -349,12 +357,18 @@ class PythonBindingsCiTests(unittest.TestCase):
             cargo.write_text(
                 '[package]\nname = "skipprd-python"\nversion = "16.0.0"\n', encoding="utf-8"
             )
+            lock = root / "Cargo.lock"
+            lock.write_text(
+                '[[package]]\nname = "skipprd-python"\nversion = "16.0.0"\n',
+                encoding="utf-8",
+            )
             stamped = module.prepare_ci_package_versions(
-                "16.0.5", pyproject=pyproject, cargo=cargo
+                "16.0.5", pyproject=pyproject, cargo=cargo, lock=lock
             )
             self.assertEqual(stamped, "16.0.5")
             self.assertIn('version = "16.0.5"', pyproject.read_text(encoding="utf-8"))
             self.assertIn('version = "16.0.5"', cargo.read_text(encoding="utf-8"))
+            self.assertIn('name = "skipprd-python"\nversion = "16.0.5"', lock.read_text(encoding="utf-8"))
             pyproject.write_text('version = "16.0.0"\n', encoding="utf-8")
             cargo.write_text(
                 '[package]\nname = "skipprd-python"\nversion = "16.0.0"\n', encoding="utf-8"
@@ -392,19 +406,38 @@ class PythonBindingsCiTests(unittest.TestCase):
             self.assertIn('version = "18.3.10"', pyproject.read_text(encoding="utf-8"))
             self.assertIn('version = "18.3.10"', cargo.read_text(encoding="utf-8"))
 
-    def test_beta_publish_does_not_stamp_pep427_build_tag(self):
+    def test_engine_tag_is_the_wheel_version_not_a_dummy_build(self):
+        module = load_wheel_version()
+        self.assertEqual(module.python_version_for_tag("16.0.10"), "16.0.10")
+        self.assertNotEqual(module.python_version_for_tag("16.0.10"), "16.0.0")
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            dummy = dist / "skippr-16.0.0-cp310-abi3-manylinux_2_28_x86_64.whl"
+            dummy.write_bytes(b"linux")
+            with self.assertRaises(SystemExit) as raised:
+                module.require_wheels_match_version(dist, "16.0.10")
+            self.assertIn("16.0.10", str(raised.exception))
+            self.assertIn("16.0.0", str(raised.exception))
+            dummy.rename(dist / "skippr-16.0.0-10-cp310-abi3-manylinux_2_28_x86_64.whl")
+            with self.assertRaises(SystemExit) as pep427:
+                module.require_wheels_match_version(dist, "16.0.10")
+            self.assertIn("PEP 427", str(pep427.exception))
+            (dist / "skippr-16.0.0-10-cp310-abi3-manylinux_2_28_x86_64.whl").unlink()
+            tagged = dist / "skippr-16.0.10-cp310-abi3-manylinux_2_28_x86_64.whl"
+            tagged.write_bytes(b"linux")
+            module.require_wheels_match_version(dist, "16.0.10")
+
+    def test_already_published_filenames_are_skipped_not_renamed(self):
         module = load_wheel_version()
         name = "skippr-18.3.10b1-cp310-abi3-manylinux_2_28_x86_64.whl"
         with tempfile.TemporaryDirectory() as tmp:
             dist = Path(tmp)
             (dist / name).write_bytes(b"linux")
-            missing = module.wheels_to_publish(
-                dist, {name}, "18.3.10b1", allow_rebuild_stamp=False
-            )
+            missing = module.wheels_to_publish(dist, {name}, "18.3.10b1")
             self.assertEqual(missing, [])
             self.assertTrue((dist / name).exists())
             self.assertEqual(
-                [p.name for p in module.wheels_to_publish(dist, set(), "18.3.10b1", allow_rebuild_stamp=False)],
+                [p.name for p in module.wheels_to_publish(dist, set(), "18.3.10b1")],
                 [name],
             )
 
@@ -423,7 +456,7 @@ class PythonBindingsCiTests(unittest.TestCase):
             self.assertFalse(linux.exists())
             self.assertTrue(darwin.exists())
 
-    def test_republish_same_semver_stamps_a_new_build_tag(self):
+    def test_already_published_same_semver_is_not_renamed(self):
         module = load_wheel_version()
         linux_name = "skippr-18.0.0-cp310-abi3-manylinux_2_28_x86_64.whl"
         darwin_name = "skippr-18.0.0-cp310-abi3-macosx_11_0_arm64.whl"
@@ -431,29 +464,15 @@ class PythonBindingsCiTests(unittest.TestCase):
             dist = Path(tmp)
             (dist / linux_name).write_bytes(b"linux")
             (dist / darwin_name).write_bytes(b"darwin")
-            stamped = module.stamp_rebuild_wheels(
+            missing = module.wheels_to_publish(
                 dist, {linux_name, darwin_name}, "18.0.0"
             )
-            names = sorted(p.name for p in stamped)
-            self.assertEqual(
-                names,
-                [
-                    "skippr-18.0.0-1-cp310-abi3-macosx_11_0_arm64.whl",
-                    "skippr-18.0.0-1-cp310-abi3-manylinux_2_28_x86_64.whl",
-                ],
-            )
-            self.assertFalse((dist / linux_name).exists())
-            self.assertTrue((dist / names[1]).exists())
-            again = module.stamp_rebuild_wheels(dist, set(names) | {linux_name}, "18.0.0")
-            self.assertEqual(
-                sorted(p.name for p in again),
-                [
-                    "skippr-18.0.0-2-cp310-abi3-macosx_11_0_arm64.whl",
-                    "skippr-18.0.0-2-cp310-abi3-manylinux_2_28_x86_64.whl",
-                ],
-            )
+            self.assertEqual(missing, [])
+            self.assertTrue((dist / linux_name).exists())
+            self.assertTrue((dist / darwin_name).exists())
+            self.assertFalse(hasattr(module, "stamp_rebuild_wheels"))
 
-    def test_missing_platform_does_not_stamp_a_build_tag(self):
+    def test_missing_platform_uploads_without_renaming(self):
         module = load_wheel_version()
         linux_name = "skippr-18.0.0-cp310-abi3-manylinux_2_28_x86_64.whl"
         darwin_name = "skippr-18.0.0-cp310-abi3-macosx_11_0_arm64.whl"
@@ -461,7 +480,7 @@ class PythonBindingsCiTests(unittest.TestCase):
             dist = Path(tmp)
             (dist / linux_name).write_bytes(b"linux")
             (dist / darwin_name).write_bytes(b"darwin")
-            missing = module.stamp_rebuild_wheels(dist, {linux_name}, "18.0.0")
+            missing = module.wheels_to_publish(dist, {linux_name}, "18.0.0")
             self.assertEqual([p.name for p in missing], [darwin_name])
             self.assertTrue((dist / linux_name).exists())
             self.assertTrue((dist / darwin_name).exists())

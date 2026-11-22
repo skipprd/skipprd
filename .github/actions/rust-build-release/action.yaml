@@ -154,6 +154,13 @@ runs:
           echo "::error::Version was not unprefixed semver (x.y.z or x.y.z-beta-N)"
           exit 1
         fi
+        if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+          expected="${{ github.ref_name }}"
+          if [[ "$VERSION" != "$expected" ]]; then
+            echo "::error::skipprd --version $VERSION must equal git tag $expected"
+            exit 1
+          fi
+        fi
     - name: Show sccache stats
       if: env.SCCACHE_BUCKET != ''
       shell: bash

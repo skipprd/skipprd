@@ -70,7 +70,7 @@ python3 .github/scripts/release_sha_batteries.py --ensure --sha "$(git rev-parse
 git tag <tag> && git push origin <tag>
 ```
 
-Python wheel: CI stamps `skippr==<tag>` from the engine tag. Do not bump committed `pyproject.toml` / `python/Cargo.toml` (dummy, like root `Cargo.toml`). Moving the same tag whose wheel filenames already exist stamps a PEP 427 build number. Do not stamp root `Cargo.toml`.
+Python wheel: CI stamps `skippr==<tag>` from the engine tag. Do not bump committed `pyproject.toml` / `python/Cargo.toml` (dummy, like root `Cargo.toml`). Tag `16.0.10` must publish `skippr-16.0.10-…` / `skippr==16.0.10`, never a dummy `16.0.0-10` build. Already-published filenames are skipped; bump the engine patch. Do not stamp root `Cargo.toml`.
 
 CHANGELOG: move `## [Unreleased]` bullets into `## [<tag>]`; leave an empty Unreleased.
 

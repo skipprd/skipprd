@@ -60,6 +60,19 @@ else
   # on hosts as new as the build runner.
   maturin build --release --compatibility manylinux_2_28 --zig --out target/wheels
 fi
+python3 - <<'PY'
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(".github/scripts").resolve()))
+from python_wheel_version import python_version_for_tag, require_wheels_match_version
+
+require_wheels_match_version(
+    Path("target/wheels"),
+    python_version_for_tag(os.environ.get("GITHUB_REF_NAME", "")),
+)
+PY
 python -m pip install --force-reinstall --no-deps target/wheels/*.whl
 python -m pytest python/tests
 # Type-check the installed wheel, not the source tree's `skippr.pyi`.
