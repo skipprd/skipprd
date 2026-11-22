@@ -135,6 +135,17 @@ main() {
         sudo mv "$bin_path" "$INSTALL_DIR/$BINARY"
     fi
 
+    stamp_install() {
+        kind="$1"
+        skippr_home="${HOME}/.skippr"
+        mkdir -p "$skippr_home" 2>/dev/null || return 0
+        printf '%s\n' "$kind" > "$skippr_home/install" 2>/dev/null || true
+    }
+    case "$RELEASES_BASE_URL" in
+        *github.com*) stamp_install github ;;
+        *) stamp_install install.sh ;;
+    esac
+
     say ""
     say "  $BINARY $tag installed to $INSTALL_DIR/$BINARY"
     say "  Engine: skipprd discover / skipprd sync"
