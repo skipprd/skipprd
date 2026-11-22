@@ -1,10 +1,12 @@
-use crate::telemetry::{clamp_catalog_stem, PluginRole, TelemetryPayload};
+use crate::telemetry::{clamp_catalog_stem, InstallKind, Origin, PluginRole, TelemetryPayload};
 
 #[test]
 fn j_telemetry_payload_has_no_pipeline_name() {
     let payload = TelemetryPayload {
-        schema: 1,
-        install_id: "00000000-0000-4000-8000-000000000001".into(),
+        schema: 2,
+        deployment_id: "00000000-0000-4000-8000-000000000001".into(),
+        install: InstallKind::Other,
+        origin: Origin::User,
         day: "2026-11-08".into(),
         version: "0.1.0".into(),
         os: "macos-aarch64".into(),

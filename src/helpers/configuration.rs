@@ -98,7 +98,7 @@ pub struct Skippr {
         skip_serializing_if = "Option::is_none"
     )]
     pub perf_profile: Option<bool>,
-    /// Anonymous usage cube. Default on (`SKIPPR_TELEMETRY`). YAML wins. `CI=true` forces off.
+    /// Anonymous usage cube. Default on (`SKIPPR_TELEMETRY`). YAML wins. CI still posts as origin=ci.
     #[serde(
         default,
         deserialize_with = "deserialize_flag",
@@ -1951,9 +1951,6 @@ impl Config {
     }
 
     pub fn telemetry_enabled(&self) -> bool {
-        if crate::telemetry::ci_forced_off() {
-            return false;
-        }
         Self::yaml_bool_or_env(
             self.skippr.as_ref().and_then(|skippr| skippr.telemetry),
             "SKIPPR_TELEMETRY",
@@ -3913,16 +3910,8 @@ schema_sinks:
             serde_yaml::from_str("skippr:\n  workspace: ws\n  telemetry: true\npipelines: {}\n")
                 .unwrap();
         assert_eq!(on.skippr.as_ref().unwrap().telemetry, Some(true));
-        assert!(!crate::telemetry::telemetry_enabled(
-            Some(false),
-            Some("1"),
-            false
-        ));
-        assert!(!crate::telemetry::telemetry_enabled(
-            Some(true),
-            Some("1"),
-            true
-        ));
+        assert!(!crate::telemetry::telemetry_enabled(Some(false), Some("1")));
+        assert!(crate::telemetry::telemetry_enabled(Some(true), Some("1")));
     }
 
     #[test]

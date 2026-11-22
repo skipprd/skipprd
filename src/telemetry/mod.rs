@@ -4,7 +4,9 @@
 //! object store and are keyed by tenant / workspace / pipeline. This cube never
 //! carries those names.
 
+use std::fs;
 use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -25,13 +27,15 @@ pub const POST_INTERVAL_SECS: u64 = 3600;
 /// Product ingest URL. Not an operator knob.
 pub const INGEST_URL: &str = "https://skippr.io/api/telemetry";
 
-const INSTALL_ID_SUFFIX: &[u8] = b"telemetry/install_id";
+const DEPLOYMENT_ID_SUFFIX: &[u8] = b"telemetry/deployment_id";
 const LAST_POST_SUFFIX: &[u8] = b"telemetry/last_post_unix";
 
 #[cfg(test)]
 const PAYLOAD_KEYS: &[&str] = &[
     "schema",
-    "install_id",
+    "deployment_id",
+    "install",
+    "origin",
     "day",
     "version",
     "os",
@@ -82,6 +86,40 @@ pub enum Command {
     Discover,
     Sync,
     Query,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    User,
+    Ci,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum InstallKind {
+    #[serde(rename = "brew")]
+    Brew,
+    #[serde(rename = "github")]
+    Github,
+    #[serde(rename = "install.sh")]
+    InstallSh,
+    #[serde(rename = "pip")]
+    Pip,
+    #[serde(rename = "cargo")]
+    Cargo,
+    #[serde(rename = "docker")]
+    Docker,
+    #[serde(rename = "other")]
+    Other,
+}
+
+/// Host identity for one skipprd machine. Not the per-pipeline Skippr Store.
+pub struct TelemetryHost {
+    pub home: PathBuf,
+    pub exe: PathBuf,
+    pub env_install: Option<String>,
+    pub origin: Origin,
+    pub docker: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -151,7 +189,9 @@ impl TelemetrySink for HttpTelemetrySink {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TelemetryPayload {
     pub schema: u8,
-    pub install_id: String,
+    pub deployment_id: String,
+    pub install: InstallKind,
+    pub origin: Origin,
     pub day: String,
     pub version: String,
     pub os: String,
@@ -207,11 +247,8 @@ struct IntervalSnap {
     apply_calls: u64,
 }
 
-/// YAML wins over env. `CI=true` forces off so GitHub e2e never hits skippr.io.
-pub fn telemetry_enabled(yaml: Option<bool>, env_telemetry: Option<&str>, ci: bool) -> bool {
-    if ci {
-        return false;
-    }
+/// YAML wins over env. CI still posts, tagged [`Origin::Ci`].
+pub fn telemetry_enabled(yaml: Option<bool>, env_telemetry: Option<&str>) -> bool {
     match yaml {
         Some(value) => value,
         None => match env_telemetry {
@@ -221,12 +258,89 @@ pub fn telemetry_enabled(yaml: Option<bool>, env_telemetry: Option<&str>, ci: bo
     }
 }
 
-pub fn ci_forced_off() -> bool {
-    std::env::var("CI")
-        .ok()
-        .as_deref()
-        .and_then(crate::helpers::configuration::parse_flag)
-        .unwrap_or(false)
+pub fn parse_install_kind(raw: &str) -> Option<InstallKind> {
+    match raw.trim() {
+        "brew" => Some(InstallKind::Brew),
+        "github" => Some(InstallKind::Github),
+        "install.sh" => Some(InstallKind::InstallSh),
+        "pip" => Some(InstallKind::Pip),
+        "cargo" => Some(InstallKind::Cargo),
+        "docker" => Some(InstallKind::Docker),
+        "other" => Some(InstallKind::Other),
+        _ => None,
+    }
+}
+
+pub fn detect_origin(flags: &[&str]) -> Origin {
+    if flags
+        .iter()
+        .any(|raw| crate::helpers::configuration::parse_flag(raw.trim()).unwrap_or(false))
+    {
+        Origin::Ci
+    } else {
+        Origin::User
+    }
+}
+
+pub fn detect_install(host: &TelemetryHost) -> InstallKind {
+    if let Some(raw) = host.env_install.as_deref() {
+        if let Some(kind) = parse_install_kind(raw) {
+            return kind;
+        }
+    }
+    if let Ok(text) = fs::read_to_string(host.home.join("install")) {
+        if let Some(kind) = parse_install_kind(&text) {
+            return kind;
+        }
+    }
+    let exe = host.exe.to_string_lossy();
+    if exe.contains("/Cellar/skipprd")
+        || exe.contains("/linuxbrew/")
+        || exe.contains("/Homebrew/Cellar/skipprd")
+    {
+        return InstallKind::Brew;
+    }
+    if exe.contains("/target/debug/")
+        || exe.contains("/target/release/")
+        || exe.contains("/.cargo/bin/")
+    {
+        return InstallKind::Cargo;
+    }
+    let name = host.exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.starts_with("python") || exe.contains("/site-packages/") {
+        return InstallKind::Pip;
+    }
+    if host.docker {
+        return InstallKind::Docker;
+    }
+    InstallKind::Other
+}
+
+impl TelemetryHost {
+    pub fn from_process() -> Self {
+        let home = skippr_home();
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("skipprd"));
+        let ci = std::env::var("CI").unwrap_or_default();
+        let github = std::env::var("GITHUB_ACTIONS").unwrap_or_default();
+        let gitlab = std::env::var("GITLAB_CI").unwrap_or_default();
+        let circle = std::env::var("CIRCLECI").unwrap_or_default();
+        let buildkite = std::env::var("BUILDKITE").unwrap_or_default();
+        let azure = std::env::var("TF_BUILD").unwrap_or_default();
+        Self {
+            home,
+            exe,
+            env_install: std::env::var("SKIPPR_INSTALL").ok(),
+            origin: detect_origin(&[&ci, &github, &gitlab, &circle, &buildkite, &azure]),
+            docker: Path::new("/.dockerenv").exists(),
+        }
+    }
+}
+
+fn skippr_home() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".skippr"),
+        None => std::env::temp_dir().join("skippr"),
+    }
 }
 
 pub fn clamp_catalog_stem(raw: &str, role: PluginRole) -> String {
@@ -259,6 +373,7 @@ pub fn maybe_post(
     clock: &dyn TelemetryClock,
     sink: &dyn TelemetrySink,
     draft: &TelemetryDraft,
+    host: &TelemetryHost,
 ) -> Result<PostDecision, TelemetryError> {
     if !enabled {
         return Ok(PostDecision::SkippedDisabled);
@@ -269,7 +384,7 @@ pub fn maybe_post(
             return Ok(PostDecision::SkippedTooSoon);
         }
     }
-    let install_id = ensure_install_id(store, fence)?;
+    let deployment_id = ensure_deployment_id(store, fence, host)?;
     let snap = read_interval_snap();
     let baseline = {
         let last_snap = LAST_INTERVAL.lock().unwrap_or_else(|err| err.into_inner());
@@ -285,8 +400,10 @@ pub fn maybe_post(
             .unwrap_or_else(|| PROCESS_START.elapsed().as_millis() as u64)
     };
     let payload = TelemetryPayload {
-        schema: 1,
-        install_id,
+        schema: 2,
+        deployment_id,
+        install: detect_install(host),
+        origin: host.origin,
         day: utc_day(now),
         version: env!("CARGO_PKG_VERSION").to_string(),
         os: os_label(),
@@ -345,6 +462,7 @@ pub fn maybe_post_from_config(config: &Config, command: Command, error_class: Er
             &SystemClock,
             &HttpTelemetrySink,
             &draft,
+            &TelemetryHost::from_process(),
         )
     };
     let _ = if tokio::runtime::Handle::try_current().is_ok() {
@@ -425,38 +543,67 @@ fn utc_day(unix_secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn install_id_key() -> Vec<u8> {
-    StoreFamily::StoreMeta.key(INSTALL_ID_SUFFIX)
+fn deployment_id_key() -> Vec<u8> {
+    StoreFamily::StoreMeta.key(DEPLOYMENT_ID_SUFFIX)
 }
 
 fn last_post_key() -> Vec<u8> {
     StoreFamily::StoreMeta.key(LAST_POST_SUFFIX)
 }
 
-fn ensure_install_id(
+fn valid_uuid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    uuid::Uuid::parse_str(trimmed).ok()?;
+    Some(trimmed.to_string())
+}
+
+fn write_host_deployment_id(home: &Path, id: &str) -> Result<(), TelemetryError> {
+    fs::create_dir_all(home).map_err(|err| TelemetryError::Store(err.to_string()))?;
+    fs::write(home.join("deployment_id"), id).map_err(|err| TelemetryError::Store(err.to_string()))
+}
+
+fn write_store_deployment_id(
     store: &dyn SkipprStore,
     fence: CatalogFence,
-) -> Result<String, TelemetryError> {
-    let key = install_id_key();
-    if let Some(bytes) =
-        SkipprStoreRead::get(store, &key).map_err(|err| TelemetryError::Store(err.to_string()))?
-    {
-        if let Ok(existing) = String::from_utf8(bytes) {
-            if uuid::Uuid::parse_str(existing.trim()).is_ok() {
-                return Ok(existing.trim().to_string());
-            }
-        }
-    }
-    let id = uuid::Uuid::new_v4().to_string();
+    id: &str,
+) -> Result<(), TelemetryError> {
     store
         .commit(
             &[KvOp::Put {
-                key,
+                key: deployment_id_key(),
                 value: id.as_bytes().to_vec(),
             }],
             fence,
         )
-        .map_err(|err| TelemetryError::Store(err.to_string()))?;
+        .map_err(|err| TelemetryError::Store(err.to_string()))
+}
+
+fn ensure_deployment_id(
+    store: &dyn SkipprStore,
+    fence: CatalogFence,
+    host: &TelemetryHost,
+) -> Result<String, TelemetryError> {
+    let host_path = host.home.join("deployment_id");
+    if let Ok(text) = fs::read_to_string(&host_path) {
+        if let Some(id) = valid_uuid(&text) {
+            write_store_deployment_id(store, fence, &id)?;
+            return Ok(id);
+        }
+    }
+    let key = deployment_id_key();
+    if let Some(bytes) =
+        SkipprStoreRead::get(store, &key).map_err(|err| TelemetryError::Store(err.to_string()))?
+    {
+        if let Ok(existing) = String::from_utf8(bytes) {
+            if let Some(id) = valid_uuid(&existing) {
+                write_host_deployment_id(&host.home, &id)?;
+                return Ok(id);
+            }
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    write_host_deployment_id(&host.home, &id)?;
+    write_store_deployment_id(store, fence, &id)?;
     Ok(id)
 }
 
@@ -559,22 +706,84 @@ fn sample_draft() -> TelemetryDraft {
     }
 }
 
+#[cfg(test)]
+fn isolated_host() -> (tempfile::TempDir, TelemetryHost) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = TelemetryHost {
+        home: dir.path().to_path_buf(),
+        exe: PathBuf::from("/usr/local/bin/skipprd"),
+        env_install: None,
+        origin: Origin::User,
+        docker: false,
+    };
+    (dir, host)
+}
+
+#[cfg(test)]
+fn post(
+    enabled: bool,
+    store: &dyn SkipprStore,
+    fence: CatalogFence,
+    clock: &dyn TelemetryClock,
+    sink: &dyn TelemetrySink,
+    host: &TelemetryHost,
+) -> Result<PostDecision, TelemetryError> {
+    maybe_post(enabled, store, fence, clock, sink, &sample_draft(), host)
+}
+
 #[test]
-fn telemetry_default_on_env_zero_off_yaml_wins_ci_forces_off() {
-    assert!(telemetry_enabled(None, None, false));
-    assert!(!telemetry_enabled(None, Some("0"), false));
-    assert!(!telemetry_enabled(None, Some("false"), false));
-    assert!(telemetry_enabled(None, Some("1"), false));
-    assert!(!telemetry_enabled(Some(false), Some("1"), false));
-    assert!(telemetry_enabled(Some(true), Some("0"), false));
-    assert!(!telemetry_enabled(None, Some("1"), true));
-    assert!(!telemetry_enabled(Some(true), Some("1"), true));
+fn telemetry_default_on_env_zero_off_yaml_wins() {
+    assert!(telemetry_enabled(None, None));
+    assert!(!telemetry_enabled(None, Some("0")));
+    assert!(!telemetry_enabled(None, Some("false")));
+    assert!(telemetry_enabled(None, Some("1")));
+    assert!(!telemetry_enabled(Some(false), Some("1")));
+    assert!(telemetry_enabled(Some(true), Some("0")));
+}
+
+#[test]
+fn detect_origin_ci_from_any_true_flag() {
+    assert_eq!(detect_origin(&[]), Origin::User);
+    assert_eq!(detect_origin(&[""]), Origin::User);
+    assert_eq!(detect_origin(&["false"]), Origin::User);
+    assert_eq!(detect_origin(&["true"]), Origin::Ci);
+    assert_eq!(detect_origin(&["0", "1"]), Origin::Ci);
+}
+
+#[test]
+fn detect_install_prefers_env_then_marker_then_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = TelemetryHost {
+        home: dir.path().to_path_buf(),
+        exe: PathBuf::from("/opt/homebrew/Cellar/skipprd/16.0.10/bin/skipprd"),
+        env_install: Some("pip".into()),
+        origin: Origin::User,
+        docker: true,
+    };
+    assert_eq!(detect_install(&host), InstallKind::Pip);
+    host.env_install = Some("nope".into());
+    fs::write(dir.path().join("install"), "install.sh\n").unwrap();
+    assert_eq!(detect_install(&host), InstallKind::InstallSh);
+    fs::remove_file(dir.path().join("install")).unwrap();
+    host.env_install = None;
+    assert_eq!(detect_install(&host), InstallKind::Brew);
+    host.exe = PathBuf::from("/Users/dev/skipprd/target/debug/skipprd");
+    assert_eq!(detect_install(&host), InstallKind::Cargo);
+    host.exe = PathBuf::from("/home/dev/.cargo/bin/skipprd");
+    assert_eq!(detect_install(&host), InstallKind::Cargo);
+    host.exe = PathBuf::from("/usr/bin/python3.12");
+    assert_eq!(detect_install(&host), InstallKind::Pip);
+    host.exe = PathBuf::from("/usr/local/bin/skipprd");
+    assert_eq!(detect_install(&host), InstallKind::Docker);
+    host.docker = false;
+    assert_eq!(detect_install(&host), InstallKind::Other);
 }
 
 #[test]
 fn maybe_post_skips_when_disabled_and_does_not_call_sink() {
     reset_interval_state();
     let (store, fence) = test_store();
+    let (_dir, host) = isolated_host();
     let sink = RecordingSink {
         posts: Mutex::new(Vec::new()),
         fail: false,
@@ -582,7 +791,7 @@ fn maybe_post_skips_when_disabled_and_does_not_call_sink() {
     let clock = FixedClock {
         now: AtomicU64::new(1_700_000_000),
     };
-    let decision = maybe_post(false, &store, fence, &clock, &sink, &sample_draft()).unwrap();
+    let decision = post(false, &store, fence, &clock, &sink, &host).unwrap();
     assert_eq!(decision, PostDecision::SkippedDisabled);
     assert!(sink.posts.lock().unwrap().is_empty());
 }
@@ -591,6 +800,7 @@ fn maybe_post_skips_when_disabled_and_does_not_call_sink() {
 fn maybe_post_allows_first_then_blocks_inside_one_hour() {
     reset_interval_state();
     let (store, fence) = test_store();
+    let (_dir, host) = isolated_host();
     let sink = RecordingSink {
         posts: Mutex::new(Vec::new()),
         fail: false,
@@ -598,22 +808,23 @@ fn maybe_post_allows_first_then_blocks_inside_one_hour() {
     let clock = FixedClock {
         now: AtomicU64::new(1_700_000_000),
     };
-    let first = maybe_post(true, &store, fence, &clock, &sink, &sample_draft()).unwrap();
+    let first = post(true, &store, fence, &clock, &sink, &host).unwrap();
     assert_eq!(first, PostDecision::Posted);
     clock.now.store(1_700_000_000 + 3_599, Ordering::SeqCst);
-    let second = maybe_post(true, &store, fence, &clock, &sink, &sample_draft()).unwrap();
+    let second = post(true, &store, fence, &clock, &sink, &host).unwrap();
     assert_eq!(second, PostDecision::SkippedTooSoon);
     assert_eq!(sink.posts.lock().unwrap().len(), 1);
     clock.now.store(1_700_000_000 + 3_600, Ordering::SeqCst);
-    let third = maybe_post(true, &store, fence, &clock, &sink, &sample_draft()).unwrap();
+    let third = post(true, &store, fence, &clock, &sink, &host).unwrap();
     assert_eq!(third, PostDecision::Posted);
     assert_eq!(sink.posts.lock().unwrap().len(), 2);
 }
 
 #[test]
-fn maybe_post_persists_install_id_and_allowlisted_payload() {
+fn maybe_post_persists_host_deployment_id_and_allowlisted_payload() {
     reset_interval_state();
     let (store, fence) = test_store();
+    let (_dir, host) = isolated_host();
     let sink = RecordingSink {
         posts: Mutex::new(Vec::new()),
         fail: false,
@@ -621,10 +832,12 @@ fn maybe_post_persists_install_id_and_allowlisted_payload() {
     let clock = FixedClock {
         now: AtomicU64::new(1_700_000_000),
     };
-    maybe_post(true, &store, fence, &clock, &sink, &sample_draft()).unwrap();
+    post(true, &store, fence, &clock, &sink, &host).unwrap();
     let posted = sink.posts.lock().unwrap()[0].clone();
-    uuid::Uuid::parse_str(&posted.install_id).expect("install uuid");
-    assert_eq!(posted.schema, 1);
+    uuid::Uuid::parse_str(&posted.deployment_id).expect("deployment uuid");
+    assert_eq!(posted.schema, 2);
+    assert_eq!(posted.origin, Origin::User);
+    assert_eq!(posted.install, InstallKind::Other);
     assert_eq!(posted.source, "postgres");
     assert_eq!(posted.sink, "athenaiceberg");
     assert_eq!(posted.command, Command::Sync);
@@ -632,6 +845,7 @@ fn maybe_post_persists_install_id_and_allowlisted_payload() {
     assert_eq!(posted.runs, 1);
     let json = serde_json::to_value(&posted).unwrap();
     let object = json.as_object().expect("object");
+    assert!(!object.contains_key("install_id"));
     assert!(!object.contains_key("pipeline_name"));
     assert!(!object.contains_key("workspace"));
     assert!(!object.contains_key("tenant"));
@@ -649,8 +863,88 @@ fn maybe_post_persists_install_id_and_allowlisted_payload() {
         fail: false,
     };
     clock.now.store(1_700_003_600, Ordering::SeqCst);
-    maybe_post(true, &store, fence, &clock, &again, &sample_draft()).unwrap();
-    assert_eq!(again.posts.lock().unwrap()[0].install_id, posted.install_id);
+    post(true, &store, fence, &clock, &again, &host).unwrap();
+    assert_eq!(
+        again.posts.lock().unwrap()[0].deployment_id,
+        posted.deployment_id
+    );
+    let on_disk = fs::read_to_string(host.home.join("deployment_id")).unwrap();
+    assert_eq!(on_disk.trim(), posted.deployment_id);
+}
+
+#[test]
+fn two_pipeline_stores_share_host_deployment_id() {
+    reset_interval_state();
+    let (store_a, fence_a) = test_store();
+    let (store_b, fence_b) = test_store();
+    let (_dir, host) = isolated_host();
+    let sink_a = RecordingSink {
+        posts: Mutex::new(Vec::new()),
+        fail: false,
+    };
+    let sink_b = RecordingSink {
+        posts: Mutex::new(Vec::new()),
+        fail: false,
+    };
+    let clock = FixedClock {
+        now: AtomicU64::new(1_700_000_000),
+    };
+    post(true, &store_a, fence_a, &clock, &sink_a, &host).unwrap();
+    clock.now.store(1_700_003_600, Ordering::SeqCst);
+    post(true, &store_b, fence_b, &clock, &sink_b, &host).unwrap();
+    assert_eq!(
+        sink_a.posts.lock().unwrap()[0].deployment_id,
+        sink_b.posts.lock().unwrap()[0].deployment_id
+    );
+}
+
+#[test]
+fn host_deployment_id_wins_over_store_replica() {
+    reset_interval_state();
+    let (store, fence) = test_store();
+    let (_dir, host) = isolated_host();
+    let host_id = "11111111-1111-4111-8111-111111111111";
+    let store_id = "22222222-2222-4222-8222-222222222222";
+    fs::write(host.home.join("deployment_id"), host_id).unwrap();
+    store
+        .commit(
+            &[KvOp::Put {
+                key: StoreFamily::StoreMeta.key(b"telemetry/deployment_id"),
+                value: store_id.as_bytes().to_vec(),
+            }],
+            fence,
+        )
+        .unwrap();
+    let sink = RecordingSink {
+        posts: Mutex::new(Vec::new()),
+        fail: false,
+    };
+    let clock = FixedClock {
+        now: AtomicU64::new(1_700_000_000),
+    };
+    post(true, &store, fence, &clock, &sink, &host).unwrap();
+    assert_eq!(sink.posts.lock().unwrap()[0].deployment_id, host_id);
+}
+
+#[test]
+fn ci_origin_still_posts() {
+    reset_interval_state();
+    let (store, fence) = test_store();
+    let (_dir, mut host) = isolated_host();
+    host.origin = Origin::Ci;
+    host.env_install = Some("cargo".into());
+    let sink = RecordingSink {
+        posts: Mutex::new(Vec::new()),
+        fail: false,
+    };
+    let clock = FixedClock {
+        now: AtomicU64::new(1_700_000_000),
+    };
+    let decision = post(true, &store, fence, &clock, &sink, &host).unwrap();
+    assert_eq!(decision, PostDecision::Posted);
+    let posted = sink.posts.lock().unwrap()[0].clone();
+    assert_eq!(posted.origin, Origin::Ci);
+    assert_eq!(posted.install, InstallKind::Cargo);
 }
 
 #[test]
@@ -673,8 +967,10 @@ fn unknown_plugin_stem_clamps_to_other() {
 #[test]
 fn telemetry_payload_has_no_pipeline_name_field() {
     let payload = TelemetryPayload {
-        schema: 1,
-        install_id: "00000000-0000-4000-8000-000000000001".into(),
+        schema: 2,
+        deployment_id: "00000000-0000-4000-8000-000000000001".into(),
+        install: InstallKind::Brew,
+        origin: Origin::User,
         day: "2026-11-08".into(),
         version: "0.1.0".into(),
         os: "macos-aarch64".into(),
@@ -706,12 +1002,16 @@ fn telemetry_payload_has_no_pipeline_name_field() {
         !encoded.contains("pipeline_name"),
         "pipeline names are unrepresentable: {encoded}"
     );
+    assert!(encoded.contains("\"install\":\"brew\""));
+    assert!(encoded.contains("\"origin\":\"user\""));
+    assert!(!encoded.contains("install_id"));
 }
 
 #[test]
 fn failed_sink_does_not_advance_semaphore() {
     reset_interval_state();
     let (store, fence) = test_store();
+    let (_dir, host) = isolated_host();
     let sink = RecordingSink {
         posts: Mutex::new(Vec::new()),
         fail: true,
@@ -719,12 +1019,12 @@ fn failed_sink_does_not_advance_semaphore() {
     let clock = FixedClock {
         now: AtomicU64::new(1_700_000_000),
     };
-    assert!(maybe_post(true, &store, fence, &clock, &sink, &sample_draft()).is_err());
+    assert!(post(true, &store, fence, &clock, &sink, &host).is_err());
     let ok = RecordingSink {
         posts: Mutex::new(Vec::new()),
         fail: false,
     };
-    let decision = maybe_post(true, &store, fence, &clock, &ok, &sample_draft()).unwrap();
+    let decision = post(true, &store, fence, &clock, &ok, &host).unwrap();
     assert_eq!(decision, PostDecision::Posted);
 }
 
