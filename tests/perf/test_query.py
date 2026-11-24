@@ -639,10 +639,11 @@ class PerfDbRunnerContractTests(unittest.TestCase):
     def test_cdc_ddb_query_fqn_is_storage_namespace(self) -> None:
         self.assertEqual(
             CDC_TABLES["ddb"],
-            "dynamodb_skipprlake_cdc.dynamodb_skippr_dynamo_cdc",
+            "dynamodb_skipprlake_cdc.dynamodb_skipprlake_cdc",
         )
         catalog = (HARNESS_DIR / "catalog.yaml").read_text(encoding="utf-8")
-        self.assertIn("dynamodb_skipprlake_cdc.dynamodb_skippr_dynamo_cdc", catalog)
+        self.assertIn("dynamodb_skipprlake_cdc.dynamodb_skipprlake_cdc", catalog)
+        self.assertNotIn("dynamodb_skipprlake_cdc.dynamodb_skippr_dynamo_cdc", catalog)
         self.assertNotIn("dynamodb_skipprlake_cdc.skippr_dynamo_cdc", catalog)
 
     def test_cdc_postgres_failure_includes_container_logs(self) -> None:

@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 DDB_SEED_SNAPSHOT_ROW_COUNT = 2
 DDB_SNAPSHOT_COUNT_SQL = (
-    "SELECT count(*) AS n FROM dynamodb_skipprlake_cdc.dynamodb_skippr_dynamo_cdc"
+    "SELECT count(*) AS n FROM dynamodb_skipprlake_cdc.dynamodb_skipprlake_cdc"
 )
 ICEBERG_SNAPSHOT_COUNT_SQL = "SELECT count(*) AS n FROM iceberg_scan('{scan}')"
 

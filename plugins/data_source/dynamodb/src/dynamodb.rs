@@ -159,7 +159,7 @@ impl DataSourceDynamodbPlugin {
             shard_offset_key,
             json_str,
             format!("dynamodb-stream://{}/{}", table_name, shard_id),
-            Some(format!("dynamodb:{}", table_name)),
+            None,
             Some(vec![meta]),
         ))
     }
@@ -358,7 +358,7 @@ impl DataSourceDynamodbPlugin {
                             offset_key.clone(),
                             json_str,
                             format!("dynamodb://{}", table_name),
-                            Some(format!("dynamodb:{}", table_name)),
+                            None,
                             cdc_rows,
                         ));
 
@@ -1098,7 +1098,7 @@ mod tests {
             .collect();
         assert_eq!(page.len(), 2);
         assert!(page.iter().all(|batch| {
-            batch.namespace.as_deref() == Some("dynamodb:orders")
+            batch.namespace.is_none()
                 && batch
                     .cdc_rows
                     .as_ref()
@@ -1106,6 +1106,7 @@ mod tests {
                     .iter()
                     .all(|row| row.source_transaction_id.is_none() && row.before.is_none())
         }));
+        assert_eq!(offset.namespace, "table");
     }
 
     #[test]
@@ -1197,10 +1198,10 @@ mod tests {
     #[test]
     fn snapshot_row_count_batches_do_not_invent_a_source_transaction_id() {
         let mut current = vec![DataSourceDynamodbPlugin::json_ingest_batch(
-            OffsetKey::new("table", "seg"),
+            OffsetKey::new("dynamodb:table", "seg"),
             "{\"id\":1}".into(),
             "dynamodb://table".into(),
-            Some("dynamodb:table".into()),
+            None,
             Some(vec![WalRowMeta::new(
                 MutationKind::Snapshot,
                 b"k".to_vec(),
@@ -1209,7 +1210,8 @@ mod tests {
         )];
         let full = take_row_count_batch(&mut current, 1).unwrap();
         assert_eq!(full.len(), 1);
-        assert_eq!(full[0].namespace.as_deref(), Some("dynamodb:table"));
+        assert!(full[0].namespace.is_none());
+        assert_eq!(full[0].offset_key.namespace, "dynamodb:table");
         assert!(full[0].cdc_rows.as_ref().unwrap()[0]
             .source_transaction_id
             .is_none());

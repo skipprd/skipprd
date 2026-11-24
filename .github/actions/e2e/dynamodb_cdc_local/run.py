@@ -192,6 +192,16 @@ def skipprd_bin() -> str:
     return str(Path(path).resolve())
 
 
+def assert_iceberg_table_is_pipeline(ns: str, pipeline: str) -> None:
+    if ns == "dynamodb_skippr_dynamo_cdc":
+        fail("hashed Dynamo dest namespace must not be the Iceberg table")
+    if ns != pipeline:
+        fail(
+            f"Iceberg table {ns!r} must be the pipeline name {pipeline!r}, "
+            "not the DynamoDB table"
+        )
+
+
 def bronze_namespace(warehouse: Path) -> str:
     bronze = warehouse / "bronze"
     if not bronze.is_dir():
@@ -445,6 +455,7 @@ def run_skipprlake(work: Path) -> None:
         with_event_ts=True,
         require_day_partitions=True,
     )
+    assert_iceberg_table_is_pipeline(ns, pipeline)
     count = iceberg_scan(
         warehouse,
         ns,
@@ -502,6 +513,7 @@ def run_skipprlake_unpartitioned(work: Path) -> None:
         warehouse,
         with_event_ts=False,
     )
+    assert_iceberg_table_is_pipeline(ns, pipeline)
     count = iceberg_scan(
         warehouse,
         ns,
@@ -547,6 +559,7 @@ def run_duckdb(work: Path) -> None:
         warehouse,
         with_event_ts=False,
     )
+    assert_iceberg_table_is_pipeline(ns, pipeline)
     token_sql = (
         "SELECT _skippr_order_token, name FROM iceberg_scan('{scan}') WHERE id = '1'"
     )

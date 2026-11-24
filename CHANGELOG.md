@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- DynamoDB ingest batches omit dest namespace again so Iceberg/Glue tables use the pipeline name. Offset and stream checkpoints stay keyed by `dynamodb:{table}` / `dynamodb-stream:{table}:{shard}`.
 - MySQL CDC e2e waits until `mysql` accepts `SELECT 1`. `mysqladmin ping` can succeed before root SQL auth is ready.
 - DynamoDB CDC e2e treats DuckDB Iceberg `event_ts` timestamps as the same instant as the source epoch seconds.
 - Schema ALTER e2e `price_string` is a non-numeric JSON string so MERGE string→long fail-closed is typed as String (digit strings discover as Integer).
