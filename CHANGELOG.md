@@ -4,9 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [16.0.12] - 2026-11-24
+
 ### Added
 
 - Iceberg `transform.identity_date_columns` (env `TRANSFORM_IDENTITY_DATE_COLUMNS`, default false) materializes UTC `year`/`month`/`day` (and `hour`) int columns and identity-partitions them so `WHERE year = 2026 AND month = 11` works. Default stays one hidden `year|month|day|hour` transform on the event-time column. File sinks ignore the flag. Recreate existing Iceberg tables when switching.
+
+### Changed
+
+- Runtime plugin crate patches (immutable CDN version paths) after DynamoDB dest namespace and Iceberg `identity_date_columns` changed the linked plugin binaries.
 
 ### Fixed
 
