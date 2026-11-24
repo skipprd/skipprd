@@ -260,8 +260,8 @@ pub(crate) fn stamp_time_partition_columns(
         .unwrap_or_default();
     if !layout.identity_date_columns {
         let transform = iceberg_time_transform(unit)?;
-        let source =
-            first_present_time_field(iceberg_schema, &layout.batch_time_fields).ok_or_else(|| {
+        let source = first_present_time_field(iceberg_schema, &layout.batch_time_fields)
+            .ok_or_else(|| {
                 io::Error::other(format!(
                     "{SPEC_MISMATCH_RECREATE} (missing time field [{}])",
                     layout.batch_time_fields.join(", ")
@@ -291,14 +291,13 @@ pub(crate) fn stamp_time_partition_columns(
     let names = identity_date_column_names(unit)?;
     let mut parts: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(batch.num_rows());
     for row in 0..batch.num_rows() {
-        let secs = event_time_posix_seconds(&batch, &layout.batch_time_fields, row).ok_or_else(
-            || {
+        let secs =
+            event_time_posix_seconds(&batch, &layout.batch_time_fields, row).ok_or_else(|| {
                 io::Error::other(format!(
                     "missing or unresolvable event time in configured batch_time_fields [{}]",
                     layout.batch_time_fields.join(", ")
                 ))
-            },
-        )?;
+            })?;
         parts.push(utc_ymdh(secs)?);
     }
     attach_identity_date_columns(batch, &names, &parts)
@@ -962,10 +961,13 @@ mod tests {
             (3, Transform::Identity),
             (4, Transform::Identity),
         ];
-        assert!(
-            live_spec_matches_layout(&schema, &live, &identity_day_layout(&["event_ts"]), false)
-                .unwrap()
-        );
+        assert!(live_spec_matches_layout(
+            &schema,
+            &live,
+            &identity_day_layout(&["event_ts"]),
+            false
+        )
+        .unwrap());
         assert!(
             !live_spec_matches_layout(&schema, &live, &day_layout(&["event_ts"]), false).unwrap()
         );
@@ -974,15 +976,13 @@ mod tests {
     #[test]
     fn identity_day_missing_calendar_columns_is_mismatch_not_error() {
         let schema = ts_schema("event_ts");
-        assert!(
-            !live_spec_matches_layout(
-                &schema,
-                &[(1, Transform::Day)],
-                &identity_day_layout(&["event_ts"]),
-                false
-            )
-            .unwrap()
-        );
+        assert!(!live_spec_matches_layout(
+            &schema,
+            &[(1, Transform::Day)],
+            &identity_day_layout(&["event_ts"]),
+            false
+        )
+        .unwrap());
     }
 
     #[test]

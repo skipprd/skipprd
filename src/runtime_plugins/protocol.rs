@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 // payload cannot steal the next length prefix (EU Staging COPY desync).
 // Bump every plugin crate patch when this constant changes so catalog paths
 // stay immutable.
-pub const RUNTIME_PROTOCOL_VERSION: u32 = 28;
+pub const RUNTIME_PROTOCOL_VERSION: u32 = 29;
 pub const COMMIT_RECEIPT_VERSION: u32 = 1;
 pub const CATALOG_INTENT_VERSION: u32 = 2;
 pub const GLUE_PARTITION_CATALOG_INTENT_VERSION: u32 = 1;
@@ -1460,8 +1460,8 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_hard_cut_to_v28() {
-        assert_eq!(RUNTIME_PROTOCOL_VERSION, 28);
+    fn protocol_version_is_hard_cut_to_v29() {
+        assert_eq!(RUNTIME_PROTOCOL_VERSION, 29);
     }
 
     #[test]

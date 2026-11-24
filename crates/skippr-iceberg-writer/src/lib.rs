@@ -929,11 +929,7 @@ impl<S: SinkSpec> IcebergWriter<S> {
             metadata,
             S::CAPABILITY.can_manage_skippr_columns,
         )?;
-        append_identity_date_columns(
-            namespace,
-            schema,
-            &self.context.output_layout,
-        )
+        append_identity_date_columns(namespace, schema, &self.context.output_layout)
     }
 
     fn live_spec_matches(
@@ -4266,6 +4262,9 @@ fn align_batch_to_iceberg_schema(
     for field in schema.fields() {
         validate_flat_column_name(field.name())?;
         if iceberg_schema.field_by_name(field.name()).is_none() {
+            if is_skippr_cdc_column(field.name()) {
+                continue;
+            }
             return Err(io::Error::other(format!(
                 "Iceberg field '{}' is not present in table schema; schema must be evolved before writing",
                 field.name()
@@ -4730,8 +4729,7 @@ fn append_identity_date_columns(
         if fields.iter().any(|field| field.name == name) {
             continue;
         }
-        let field_id =
-            unique_iceberg_field_id(namespace, &[name.to_string()], &seen_field_ids);
+        let field_id = unique_iceberg_field_id(namespace, &[name.to_string()], &seen_field_ids);
         seen_field_ids.insert(field_id, ());
         fields.push(Arc::new(NestedField::new(
             field_id,
@@ -4772,27 +4770,40 @@ fn iceberg_schema_from_output_metadata(
         .map_err(|err| io::Error::other(err.to_string()))
 }
 
+const SKIPPR_CDC_COLUMN_NAMES: &[&str] = &[
+    "_skippr_mutation",
+    "_skippr_order_token",
+    "_skippr_tie_seq",
+    "_skippr_tie_ordinal",
+    "_skippr_tie_row",
+];
+
+fn is_skippr_cdc_column(name: &str) -> bool {
+    SKIPPR_CDC_COLUMN_NAMES.contains(&name)
+}
+
+fn skippr_cdc_column_type(name: &str) -> Type {
+    match name {
+        "_skippr_mutation" | "_skippr_order_token" => Type::Primitive(PrimitiveType::String),
+        "_skippr_tie_seq" | "_skippr_tie_row" => Type::Primitive(PrimitiveType::Long),
+        "_skippr_tie_ordinal" => Type::Primitive(PrimitiveType::Int),
+        other => unreachable!("skippr CDC column {other}"),
+    }
+}
+
 fn append_cdc_encoded_fields(
     namespace: &str,
     fields: &mut Vec<Arc<NestedField>>,
     seen_field_ids: &mut HashMap<i32, ()>,
 ) {
-    for (name, ty) in [
-        ("_skippr_mutation", Type::Primitive(PrimitiveType::String)),
-        (
-            "_skippr_order_token",
-            Type::Primitive(PrimitiveType::String),
-        ),
-        ("_skippr_tie_seq", Type::Primitive(PrimitiveType::Long)),
-        ("_skippr_tie_ordinal", Type::Primitive(PrimitiveType::Int)),
-        ("_skippr_tie_row", Type::Primitive(PrimitiveType::Long)),
-    ] {
-        if fields.iter().any(|field| field.name == name) {
+    for name in SKIPPR_CDC_COLUMN_NAMES {
+        let ty = skippr_cdc_column_type(name);
+        if fields.iter().any(|field| field.name == *name) {
             continue;
         }
         let field_id = unique_iceberg_field_id(namespace, &[name.to_string()], seen_field_ids);
         seen_field_ids.insert(field_id, ());
-        fields.push(Arc::new(NestedField::new(field_id, name, ty, false)));
+        fields.push(Arc::new(NestedField::new(field_id, *name, ty, false)));
     }
 }
 
@@ -5662,6 +5673,75 @@ mod tests {
             .unwrap();
         assert_eq!(amount.value(0), 10);
         assert_eq!(id.value(0), 1);
+    }
+
+    #[test]
+    fn apply_iceberg_field_ids_drops_unmanaged_skippr_cdc_columns() {
+        let iceberg_schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
+        let batch = RecordBatch::try_from_iter(vec![
+            ("id", Arc::new(Int64Array::from(vec![1i64])) as ArrayRef),
+            (
+                "name",
+                Arc::new(StringArray::from(vec!["alpha"])) as ArrayRef,
+            ),
+            (
+                "_skippr_mutation",
+                Arc::new(StringArray::from(vec!["insert"])) as ArrayRef,
+            ),
+            (
+                "_skippr_order_token",
+                Arc::new(StringArray::from(vec!["ab"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let aligned = apply_iceberg_field_ids(batch, &iceberg_schema).unwrap();
+        assert_eq!(aligned.num_columns(), 2);
+        assert_eq!(aligned.schema().field(0).name(), "id");
+        assert_eq!(aligned.schema().field(1).name(), "name");
+        assert!(aligned
+            .schema()
+            .column_with_name("_skippr_mutation")
+            .is_none());
+        assert!(aligned
+            .schema()
+            .column_with_name("_skippr_order_token")
+            .is_none());
+    }
+
+    #[test]
+    fn apply_iceberg_field_ids_still_fail_closed_on_unknown_user_columns() {
+        let iceberg_schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![NestedField::required(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Long),
+            )
+            .into()])
+            .build()
+            .unwrap();
+        let batch = RecordBatch::try_from_iter(vec![
+            ("id", Arc::new(Int64Array::from(vec![1i64])) as ArrayRef),
+            (
+                "extra_user_col",
+                Arc::new(StringArray::from(vec!["x"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let err = apply_iceberg_field_ids(batch, &iceberg_schema)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("extra_user_col") && err.contains("schema must be evolved"),
+            "{err}"
+        );
     }
 
     #[test]

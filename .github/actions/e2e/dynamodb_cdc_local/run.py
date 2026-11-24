@@ -560,17 +560,29 @@ def run_duckdb(work: Path) -> None:
         with_event_ts=False,
     )
     assert_iceberg_table_is_pipeline(ns, pipeline)
-    token_sql = (
-        "SELECT _skippr_order_token, name FROM iceberg_scan('{scan}') WHERE id = '1'"
+    count = iceberg_scan(
+        warehouse,
+        ns,
+        "SELECT count(DISTINCT id) FROM iceberg_scan('{scan}')",
     )
-    scan_out = iceberg_scan(warehouse, ns, token_sql)
-    data = csv_data_rows(scan_out)
-    if not data:
-        fail(f"DuckDB iceberg_scan had no rows: {scan_out!r}")
-    token, name = data[-1].split(",")[:2]
-    assert_hex_token(token)
-    if token == "0" * len(token):
-        fail("winning DuckDB token is still the snapshot zeros")
+    if count.splitlines()[-1].strip() != "2":
+        fail(f"expected 2 distinct keys in DuckDB Iceberg after late delete, got {count!r}")
+    deleted = iceberg_scan(
+        warehouse,
+        ns,
+        "SELECT count(*) FROM iceberg_scan('{scan}') WHERE id = '2'",
+    )
+    if deleted.splitlines()[-1].strip() != "0":
+        fail(f"expected id=2 absent after DynamoDB Remove, got {deleted!r}")
+    name_out = iceberg_scan(
+        warehouse,
+        ns,
+        "SELECT name FROM iceberg_scan('{scan}') WHERE id = '1'",
+    )
+    names = csv_data_rows(name_out)
+    if not names:
+        fail(f"DuckDB iceberg_scan had no rows: {name_out!r}")
+    name = names[-1].split(",")[0]
     if name != "alpha-prime":
         fail(f"DuckDB name={name!r}")
 

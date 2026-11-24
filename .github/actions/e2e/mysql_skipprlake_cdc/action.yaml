@@ -33,10 +33,16 @@ runs:
           --binlog-format=ROW \
           --binlog-row-image=FULL
         ready=0
+        streak=0
         for _ in $(seq 1 90); do
           if docker exec skippr-mysql-cdc mysql -uroot -pmysql -e 'SELECT 1' >/dev/null 2>&1; then
-            ready=1
-            break
+            streak=$((streak + 1))
+            if [ "${streak}" -ge 5 ]; then
+              ready=1
+              break
+            fi
+          else
+            streak=0
           fi
           sleep 1
         done

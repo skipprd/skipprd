@@ -285,7 +285,9 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("expected 2 distinct keys", dynamodb_cdc_run)
         self.assertIn("id=2 absent", dynamodb_cdc_run)
         self.assertIn("poll_stream_lake", dynamodb_cdc_run)
-        self.assertIn("winning DuckDB token is still the snapshot zeros", dynamodb_cdc_run)
+        self.assertIn("winning SkipprLake token is still the snapshot zeros", dynamodb_cdc_run)
+        self.assertIn("DuckDB name=", dynamodb_cdc_run)
+        self.assertNotIn("winning DuckDB token", dynamodb_cdc_run)
         self.assertIn("wait_snapshot_rows_in_lake", dynamodb_cdc_run)
         self.assertIn("follow_cdc", dynamodb_cdc_run)
         self.assertIn("ddb_cdc", dynamodb_cdc_run)
@@ -319,6 +321,8 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("skippr-plugin-data-source-mysql", mysql_cdc)
         self.assertIn("mysql -uroot -pmysql -e 'SELECT 1'", mysql_cdc)
         self.assertNotIn("mysqladmin ping", mysql_cdc)
+        self.assertIn("streak=$((streak + 1))", mysql_cdc)
+        self.assertIn('[ "${streak}" -ge 5 ]', mysql_cdc)
         self.assertIn("snapshot_then_cdc", mysql_cdc_yml)
         self.assertIn("business_key_columns:\n        - id", mysql_cdc_yml)
         postgres_cdc_job = text.split("\n  e2e_postgres_cdc:", 1)[1].split(
@@ -472,6 +476,9 @@ class RustCiTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("event_ts_equals_epoch", run_py)
         self.assertNotIn("event_ts != str(EVENT_TS_STREAM_UPDATE)", run_py)
+        duckdb_fn = run_py[run_py.index("def run_duckdb") : run_py.index("def main")]
+        self.assertNotIn("_skippr_order_token", duckdb_fn)
+        self.assertIn("SELECT name FROM iceberg_scan", duckdb_fn)
 
     def test_schema_alter_e2e_merge_string_stays_string_after_discover(self) -> None:
         wave1 = (
@@ -491,6 +498,14 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("fail_closed_merge_string_into_long", alter_matrix)
         self.assertIn("price_string should remain", alter_matrix)
         self.assertNotIn("price_string should be merged away", alter_matrix)
+        self.assertIn(
+            "MERGE COLUMN detail_record_geofence_id INTO detail_geofence_id",
+            alter_matrix,
+        )
+        self.assertNotIn(
+            "MERGE COLUMN detail_record.geofence_id INTO detail.geofence_id",
+            alter_matrix,
+        )
 
     def test_composite_action_yaml_root_keys_only(self) -> None:
         allowed = {"name", "description", "inputs", "runs"}

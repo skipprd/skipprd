@@ -112,7 +112,7 @@ SUCCESS = [
     ),
     (
         "merge_flatten_geofence_sibling",
-        "ALTER TABLE s3_alter MERGE COLUMN detail_record.geofence_id INTO detail.geofence_id",
+        "ALTER TABLE s3_alter MERGE COLUMN detail_record_geofence_id INTO detail_geofence_id",
         True,
         None,
     ),

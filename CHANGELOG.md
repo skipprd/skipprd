@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [16.0.13] - 2026-11-24
+
+### Changed
+
+- Runtime protocol 29. `identity_date_columns` on `RuntimeOutputLayout` is a bincode field; protocol 28 plugins cannot decode a 16.0.12+ host. CDN plugin crate patches bump so version paths stay immutable.
+
+### Fixed
+
+- MySQL CDC e2e waits for five consecutive `SELECT 1` successes so container init restart cannot look ready then fail on `CREATE TABLE`.
+- Flattened schema ALTER e2e merges `detail_record_geofence_id` into `detail_geofence_id` (underscore names). Dotted SQL fail-closes on flattened pipelines.
+- DuckDB Iceberg compact drops unmanaged `_skippr_*` CDC columns instead of failing when dest schema omits them (`can_manage_skippr_columns` is false). DuckDB e2e asserts user columns, not order tokens.
+
 ## [16.0.12] - 2026-11-24
 
 ### Added

@@ -732,11 +732,11 @@ skipprd = { path = "../.." }
         self.assertIn('"runner_baseline": "skippr-darwin-arm64"', targets)
         self.assertNotIn("skippr-darwin-arm64-8", targets)
 
-    def test_workspace_runtime_protocol_version_is_28(self) -> None:
+    def test_workspace_runtime_protocol_version_is_29(self) -> None:
         repo = Path(__file__).resolve().parents[2]
         self.assertEqual(
             runtime_plugin_catalog.workspace_runtime_protocol_version(repo),
-            28,
+            29,
         )
 
     def test_e2e_yaml_has_no_schema_sinks(self) -> None:
