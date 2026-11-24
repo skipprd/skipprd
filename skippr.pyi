@@ -1476,6 +1476,7 @@ class Transform:
         watermark_delay: str | None = None,
         compute: list[ComputeItem] | None = None,
         batch_time_unit: BatchTimeUnit | None = None,
+        identity_date_columns: bool | None = None,
         flatten_events: bool | None = None,
         record_field_path: str | None = None,
         batch_partition_fields: str | None = None,
@@ -1494,6 +1495,7 @@ class Transform:
             watermark_delay: Watermark delay parsed at the edge to Duration (`5 minutes`).
             compute: Declared compute. SQL/SDL items are `{name, type, value}`. `type: py` is `{name, path, handler}`. Journaled as `ComputeKind`.
             batch_time_unit: Time-partition granularity: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`.
+            identity_date_columns: Iceberg: materialize UTC `year`/`month`/`day` (and `hour`) int columns and identity-partition them. Default false (`TRANSFORM_IDENTITY_DATE_COLUMNS`): hidden time transform.
             flatten_events: Flatten nested objects into underscore-separated columns (`contact_name`). Default false (`TRANSFORM_FLATTEN_EVENTS`).
             record_field_path: JSON pointer/path to the array of records inside each source object. Unset means the object is the record.
             batch_partition_fields: Hive-style partition columns. Comma-separated; nested paths use dots (`country,product.category`).
@@ -1528,6 +1530,12 @@ class Transform:
         """Time-partition granularity: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`.
 
         YAML key `batch_time_unit`."""
+        ...
+    @property
+    def identity_date_columns(self) -> bool | None:
+        """Iceberg: materialize UTC `year`/`month`/`day` (and `hour`) int columns and identity-partition them. Default false (`TRANSFORM_IDENTITY_DATE_COLUMNS`): hidden time transform.
+
+        YAML key `identity_date_columns`."""
         ...
     @property
     def flatten_events(self) -> bool | None:

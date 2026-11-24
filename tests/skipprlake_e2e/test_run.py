@@ -68,6 +68,7 @@ class SkipprLakeE2eHarnessTests(unittest.TestCase):
             text = config.read_text(encoding="utf-8")
             self.assertIn("batch_time_fields: event_ts", text)
             self.assertIn("batch_time_unit: day", text)
+            self.assertNotIn("identity_date_columns:", text)
             self.assertNotIn("time_partition_prefix", text)
             self.assertIn("CREATE TABLE shop.name_totals", text)
             self.assertNotIn("aggregates:", text)
@@ -91,12 +92,30 @@ class SkipprLakeE2eHarnessTests(unittest.TestCase):
             self.assertIn("name: shop.positive_two", text)
             self.assertFalse((config.parent / "compute").exists())
 
+    def test_skippr_yml_identity_date_columns_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "skippr.yml"
+            harness.write_skippr_yml(
+                config,
+                Path(tmp) / "source",
+                Path(tmp) / "warehouse",
+                identity_date_columns=True,
+            )
+            text = config.read_text(encoding="utf-8")
+            self.assertIn("identity_date_columns: true", text)
+            self.assertIn("batch_time_unit: day", text)
+
     def test_date_partition_sql_filters_event_ts_day_window(self) -> None:
         self.assertEqual(
             harness.date_partition_sql("bronze.shop", 2026, 11, 7),
             "SELECT count(*) FROM bronze.shop "
             "WHERE event_ts >= TIMESTAMP '2026-11-07 00:00:00' "
             "AND event_ts < TIMESTAMP '2026-11-08 00:00:00'",
+        )
+        self.assertEqual(
+            harness.date_partition_sql("bronze.shop", 2026, 11, 7, identity=True),
+            "SELECT count(*) FROM bronze.shop "
+            "WHERE year = 2026 AND month = 11 AND day = 7",
         )
 
     def test_assert_iceberg_date_partitions_checks_both_days_and_missing(self) -> None:
@@ -116,6 +135,26 @@ class SkipprLakeE2eHarnessTests(unittest.TestCase):
         self.assertEqual(len(seen), 3)
         self.assertTrue(all("event_ts >=" in sql and "TIMESTAMP" in sql for sql in seen))
         self.assertTrue(all("year =" not in sql and "month =" not in sql for sql in seen))
+
+    def test_assert_iceberg_date_partitions_identity_uses_year_month_day(self) -> None:
+        seen: list[str] = []
+
+        def count_sql(sql: str) -> int:
+            seen.append(sql)
+            if "year = 2026 AND month = 11 AND day = 7" in sql:
+                return 6
+            if "year = 2026 AND month = 11 AND day = 8" in sql:
+                return 6
+            if "year = 2026 AND month = 11 AND day = 9" in sql:
+                return 0
+            raise AssertionError(sql)
+
+        harness.assert_iceberg_date_partitions(
+            count_sql, "bronze.shop", identity=True
+        )
+        self.assertEqual(len(seen), 3)
+        self.assertTrue(all("year =" in sql and "month =" in sql and "day =" in sql for sql in seen))
+        self.assertTrue(all("event_ts" not in sql for sql in seen))
 
     def test_assert_iceberg_amount_sum_checks_source_amounts(self) -> None:
         seen: list[str] = []

@@ -10829,6 +10829,7 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "bytes",
+ "chrono",
  "datafusion 55.2.0",
  "futures",
  "hex",

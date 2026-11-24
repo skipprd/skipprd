@@ -57,7 +57,8 @@ pub async fn apply_namespace_field_rows(
         return Err("namespace must not be empty".to_string());
     }
     let flatten = config.get_transform_flatten_events();
-    let namespace_metadata = namespace_metadata_from_field_rows(config, fields, flatten)?;
+    let mut namespace_metadata = namespace_metadata_from_field_rows(config, fields, flatten)?;
+    Metadata::repair_field_identity(ns, &mut namespace_metadata);
     let fields_written = namespace_metadata.field_details().len();
 
     let mut pipeline_metadata = match config.get_metadata().await {
@@ -116,6 +117,21 @@ mod tests {
 
         let amount = metadata.fields.get("amount").expect("amount field");
         assert_eq!(amount.determined_type, SkipprDataType::Double);
+    }
+
+    #[test]
+    fn apply_rows_assign_nonzero_field_ids() {
+        let rows = vec![MetadataFieldRow {
+            name: "time".to_string(),
+            field_type: "timestamp".to_string(),
+            nullable: true,
+        }];
+        let mut metadata = namespace_metadata_from_field_rows(&Config::new(), &rows, false)
+            .expect("build metadata");
+        Metadata::repair_field_identity("trucks", &mut metadata);
+        let time = metadata.fields.get("time").expect("time");
+        assert_ne!(time.field_id, 0, "dest time must not collide with root id 0");
+        Metadata::validate_field_identity("trucks", &metadata).unwrap();
     }
 
     #[test]

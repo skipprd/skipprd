@@ -124,8 +124,25 @@ def write_source(source_dir: Path) -> None:
         )
 
 
-def write_skippr_yml(path: Path, source_dir: Path, warehouse: Path) -> None:
+def identity_date_columns_enabled() -> bool:
+    return os.environ.get("SKIPPRLAKE_IDENTITY_DATE_COLUMNS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def write_skippr_yml(
+    path: Path,
+    source_dir: Path,
+    warehouse: Path,
+    *,
+    identity_date_columns: bool = False,
+) -> None:
     warehouse_uri = f"file://{warehouse}"
+    identity_yaml = (
+        "      identity_date_columns: true\n" if identity_date_columns else ""
+    )
     path.write_text(
         f"""skippr:
   workspace: smoke
@@ -141,6 +158,7 @@ pipelines:
     transform:
       batch_time_fields: event_ts
       batch_time_unit: day
+{identity_yaml}
       compute:
         - name: shop.name_totals
           type: sql
@@ -321,7 +339,14 @@ def stage_plugins(config_path: Path) -> str:
     return lines[-1]
 
 
-def date_partition_sql(table: str, year: int, month: int, day: int) -> str:
+def date_partition_sql(
+    table: str, year: int, month: int, day: int, *, identity: bool = False
+) -> str:
+    if identity:
+        return (
+            f"SELECT count(*) FROM {table} "
+            f"WHERE year = {year} AND month = {month} AND day = {day}"
+        )
     start = f"{year:04d}-{month:02d}-{day:02d} 00:00:00"
     nxt = _next_day(year, month, day)
     end = f"{nxt[0]:04d}-{nxt[1]:02d}-{nxt[2]:02d} 00:00:00"
@@ -375,16 +400,22 @@ def skipprd_query_count(
     return count
 
 
-def assert_iceberg_date_partitions(count_sql, table: str) -> None:
+def assert_iceberg_date_partitions(
+    count_sql, table: str, *, identity: bool = False
+) -> None:
+    kind = (
+        "Iceberg identity year/month/day columns"
+        if identity
+        else "Iceberg day(event_ts) hidden partitions"
+    )
     for part in (*DAY_PARTITIONS, MISSING_DAY):
-        sql = date_partition_sql(table, part["year"], part["month"], part["day"])
+        sql = date_partition_sql(
+            table, part["year"], part["month"], part["day"], identity=identity
+        )
         got = count_sql(sql)
         expected = EXPECTED[part["count_key"]]
         if got != expected:
-            raise HarnessError(
-                f"{table} {sql} count {got} != {expected} "
-                "(Iceberg day(event_ts) hidden partitions)"
-            )
+            raise HarnessError(f"{table} {sql} count {got} != {expected} ({kind})")
 
 
 def amount_sum_sql(table: str) -> str:
@@ -625,7 +656,8 @@ def main() -> int:
         data_dir = workdir / "data"
         write_source(source)
         config = workdir / "skippr.yml"
-        write_skippr_yml(config, source, warehouse)
+        identity = identity_date_columns_enabled()
+        write_skippr_yml(config, source, warehouse, identity_date_columns=identity)
         apply_plugin_pins(config)
         ddb_local.start(port=DDB_PORT, tables=[STORE_TABLE], container=DDB_CONTAINER)
         skipprd = build_skipprd()
@@ -644,6 +676,7 @@ def main() -> int:
         assert_iceberg_date_partitions(
             lambda sql: skipprd_query_count(skipprd, config, env, sql),
             QUERY_TABLE,
+            identity=identity,
         )
         log("stage skipprd query Iceberg amount sum")
         assert_iceberg_amount_sum(
@@ -732,6 +765,7 @@ def main() -> int:
                 endpoints["flight"], sql, token=TOKEN
             ),
             FLIGHT_TABLE,
+            identity=identity,
         )
         log("stage Flight Iceberg amount sum")
         assert_iceberg_amount_sum(

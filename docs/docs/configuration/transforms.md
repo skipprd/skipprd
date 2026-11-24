@@ -60,6 +60,7 @@ pipelines:
 | `partition_allowed_values` | `TRANSFORM_PARTITION_ALLOWED_VALUES` | none | Comma-separated values allowed as partition values. Requires `batch_partition_fields`. |
 | `batch_time_fields` | `TRANSFORM_BATCH_TIME_FIELDS` | none | Timestamp fields used for time partitions. Comma-separated; Skipprd uses the first one present in each record. |
 | `batch_time_unit` | `TRANSFORM_BATCH_TIME_UNIT` | none | Time-partition depth: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`. |
+| `identity_date_columns` | `TRANSFORM_IDENTITY_DATE_COLUMNS` | `false` | Iceberg only: materialize UTC `year`/`month`/`day` (and `hour`) int columns and identity-partition them so `WHERE year = 2026 AND month = 11` works. Default stays a hidden time transform on the event-time column. Requires `batch_time_fields` and `batch_time_unit`. File sinks already write `year=` folders and ignore this flag. |
 | `time_partition_prefix` | `TRANSFORM_TIME_PARTITION_PREFIX` | none | Text added before each time-partition folder name. |
 | `flatten_events` | `TRANSFORM_FLATTEN_EVENTS` | `false` | Turn nested objects into top-level columns with underscore names. |
 | `record_field_path` | `TRANSFORM_RECORD_FIELD_PATH` | none (each object is a record) | Path to an array of records inside each source object. |
@@ -84,7 +85,7 @@ Without `namespace_fields`, all records from a source share one table, apart fro
 Partitions organise files into folders so query engines can skip folders a filter rules out.
 
 - **By field:** `batch_partition_fields: country` writes `p_country=GB/`, `p_country=US/`, and so on. To cap the number of partitions, list the values you want in `partition_allowed_values`; other values are not used as partition values.
-- **By time:** `batch_time_fields: created_at` with `batch_time_unit: day` writes `year=2026/month=10/day=9/` folders on file sinks (S3, GCS, Azure Blob, Local file, Hive Athena). Each unit includes the coarser ones above it. `time_partition_prefix: p_` changes those to `p_year=2026/p_month=10/p_day=9/`. Iceberg destinations (SkipprLake, Athena Iceberg, DuckDB Iceberg) use one hidden `year|month|day|hour` transform on that timestamp instead, and identity-partition `batch_partition_fields`. `minute` is File-only.
+- **By time:** `batch_time_fields: created_at` with `batch_time_unit: day` writes `year=2026/month=10/day=9/` folders on file sinks (S3, GCS, Azure Blob, Local file, Hive Athena). Each unit includes the coarser ones above it. `time_partition_prefix: p_` changes those to `p_year=2026/p_month=10/p_day=9/`. Iceberg destinations (SkipprLake, Athena Iceberg, DuckDB Iceberg) default to one hidden `year|month|day|hour` transform on that timestamp, and identity-partition `batch_partition_fields`. Set `identity_date_columns: true` to materialize UTC calendar int columns and identity-partition those instead (`day` → `year`,`month`,`day`). Do not use Iceberg’s `year()` transform as a column named `year` (that stores years since 1970). `minute` is File-only.
 
 Setting `batch_time_unit` without `batch_time_fields`, or `partition_allowed_values` without `batch_partition_fields`, stops the run with `Config dependency missing: ...`.
 

@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Iceberg `transform.identity_date_columns` (env `TRANSFORM_IDENTITY_DATE_COLUMNS`, default false) materializes UTC `year`/`month`/`day` (and `hour`) int columns and identity-partitions them so `WHERE year = 2026 AND month = 11` works. Default stays one hidden `year|month|day|hour` transform on the event-time column. File sinks ignore the flag. Recreate existing Iceberg tables when switching.
+
 ### Fixed
 
 - DynamoDB ingest batches omit dest namespace again so Iceberg/Glue tables use the pipeline name. Offset and stream checkpoints stay keyed by `dynamodb:{table}` / `dynamodb-stream:{table}:{shard}`.

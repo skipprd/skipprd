@@ -924,10 +924,15 @@ impl<S: SinkSpec> IcebergWriter<S> {
         namespace: &str,
         metadata: &OutputMetadata,
     ) -> Result<Schema, io::Error> {
-        iceberg_schema_from_output_metadata(
+        let schema = iceberg_schema_from_output_metadata(
             namespace,
             metadata,
             S::CAPABILITY.can_manage_skippr_columns,
+        )?;
+        append_identity_date_columns(
+            namespace,
+            schema,
+            &self.context.output_layout,
         )
     }
 
@@ -4705,6 +4710,43 @@ fn partition_struct_from_table_and_batches(
     Ok(stored_partition_to_struct(&values))
 }
 
+fn append_identity_date_columns(
+    namespace: &str,
+    schema: Schema,
+    layout: &skippr_runtime_sdk::protocol::RuntimeOutputLayout,
+) -> Result<Schema, io::Error> {
+    if !time_partition::layout_uses_identity_date_columns(layout) {
+        return Ok(schema);
+    }
+    let unit = layout
+        .time_partition_granularity
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    let names = time_partition::identity_date_column_names(unit)?;
+    let mut fields: Vec<Arc<NestedField>> = schema.as_struct().fields().to_vec();
+    let mut seen_field_ids: HashMap<i32, ()> = fields.iter().map(|field| (field.id, ())).collect();
+    for name in names {
+        if fields.iter().any(|field| field.name == name) {
+            continue;
+        }
+        let field_id =
+            unique_iceberg_field_id(namespace, &[name.to_string()], &seen_field_ids);
+        seen_field_ids.insert(field_id, ());
+        fields.push(Arc::new(NestedField::new(
+            field_id,
+            name,
+            Type::Primitive(PrimitiveType::Int),
+            false,
+        )));
+    }
+    Schema::builder()
+        .with_schema_id(schema.schema_id())
+        .with_fields(fields)
+        .build()
+        .map_err(|err| io::Error::other(err.to_string()))
+}
+
 fn iceberg_schema_from_output_metadata(
     namespace: &str,
     metadata: &OutputMetadata,
@@ -5266,6 +5308,47 @@ mod tests {
         let schema = iceberg_schema_from_output_metadata("orders", &metadata, true).unwrap();
         assert_eq!(schema.schema_id(), 0);
         assert!(schema.field_by_name("_skippr_mutation").is_some());
+    }
+
+    #[test]
+    fn append_identity_date_columns_adds_year_month_day_ints() {
+        let metadata = output_metadata(json!({
+            "out_field_name": "",
+            "determined_type": "record",
+            "determined_type_values": "",
+            "fields": {
+                "event_ts": {
+                    "out_field_name": "event_ts",
+                    "determined_type": "timestamp",
+                    "determined_type_values": "",
+                    "field_id": 11,
+                    "schema_id": 1,
+                    "lineage_id": "orders:event_ts",
+                    "nullable": false,
+                    "default_value": null,
+                    "fields": {}
+                }
+            }
+        }));
+        let schema = iceberg_schema_from_output_metadata("orders", &metadata, true).unwrap();
+        let layout = skippr_runtime_sdk::protocol::RuntimeOutputLayout {
+            time_partition_granularity: Some("day".into()),
+            batch_time_fields: vec!["event_ts".into()],
+            identity_date_columns: true,
+            ..skippr_runtime_sdk::protocol::RuntimeOutputLayout::default()
+        };
+        let with_cols = append_identity_date_columns("orders", schema.clone(), &layout).unwrap();
+        assert!(with_cols.field_by_name("year").is_some());
+        assert!(with_cols.field_by_name("month").is_some());
+        assert!(with_cols.field_by_name("day").is_some());
+        assert!(with_cols.field_by_name("hour").is_none());
+        let hidden = skippr_runtime_sdk::protocol::RuntimeOutputLayout {
+            time_partition_granularity: Some("day".into()),
+            batch_time_fields: vec!["event_ts".into()],
+            ..skippr_runtime_sdk::protocol::RuntimeOutputLayout::default()
+        };
+        let unchanged = append_identity_date_columns("orders", schema, &hidden).unwrap();
+        assert!(unchanged.field_by_name("year").is_none());
     }
 
     #[test]

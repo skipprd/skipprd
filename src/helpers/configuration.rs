@@ -262,6 +262,13 @@ pub struct Transform {
     /// Time-partition granularity: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_time_unit: Option<BatchTimeUnit>,
+    /// Iceberg: materialize UTC `year`/`month`/`day` (and `hour`) int columns and identity-partition them. Default false (`TRANSFORM_IDENTITY_DATE_COLUMNS`): hidden time transform.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub identity_date_columns: Option<bool>,
     /// Flatten nested objects into underscore-separated columns (`contact_name`). Default false (`TRANSFORM_FLATTEN_EVENTS`).
     #[serde(
         default,
@@ -1548,6 +1555,14 @@ impl Config {
         )
     }
 
+    pub fn get_transform_identity_date_columns(&self) -> bool {
+        Self::yaml_bool_or_env(
+            self.get_transform_config().identity_date_columns,
+            "TRANSFORM_IDENTITY_DATE_COLUMNS",
+            "false",
+        )
+    }
+
     pub fn get_transform_record_field_path(&self) -> String {
         Self::yaml_or_env(
             self.get_transform_config().record_field_path.as_ref(),
@@ -1787,6 +1802,21 @@ impl Config {
             if batch_time_fields.is_empty() {
                 violations.push(
                     "Config dependency missing: 'TRANSFORM_BATCH_TIME_FIELDS' is required when 'TRANSFORM_BATCH_TIME_UNIT' is set."
+                        .to_string(),
+                );
+            }
+        }
+
+        if self.get_transform_identity_date_columns() {
+            if batch_time_unit.is_empty() {
+                violations.push(
+                    "Config dependency missing: 'TRANSFORM_BATCH_TIME_UNIT' is required when 'TRANSFORM_IDENTITY_DATE_COLUMNS' is set."
+                        .to_string(),
+                );
+            }
+            if batch_time_fields.is_empty() {
+                violations.push(
+                    "Config dependency missing: 'TRANSFORM_BATCH_TIME_FIELDS' is required when 'TRANSFORM_IDENTITY_DATE_COLUMNS' is set."
                         .to_string(),
                 );
             }
@@ -3154,6 +3184,41 @@ compute:
         assert_eq!(parse_flag(" YES "), Some(true));
         assert_eq!(parse_flag("f"), Some(false));
         assert!(!Config::truth_value("garbage"));
+    }
+
+    #[test]
+    fn identity_date_columns_requires_event_time_and_unit() {
+        let missing: Config = serde_yaml::from_str(
+            "pipelines:\n  p:\n    transform:\n      identity_date_columns: true\n",
+        )
+        .unwrap();
+        let violations = missing
+            .bind_pipeline("p")
+            .get_config_dependency_violations();
+        assert!(
+            violations.iter().any(|v| v.contains("TRANSFORM_IDENTITY_DATE_COLUMNS")
+                && v.contains("TRANSFORM_BATCH_TIME_UNIT")),
+            "{violations:?}"
+        );
+        assert!(
+            violations.iter().any(|v| v.contains("TRANSFORM_IDENTITY_DATE_COLUMNS")
+                && v.contains("TRANSFORM_BATCH_TIME_FIELDS")),
+            "{violations:?}"
+        );
+
+        let ok: Config = serde_yaml::from_str(
+            "pipelines:\n  p:\n    transform:\n      event_time: time\n      batch_time_unit: day\n      identity_date_columns: true\n",
+        )
+        .unwrap();
+        let bound = ok.bind_pipeline("p");
+        assert!(bound.get_transform_identity_date_columns());
+        let ok_violations: Vec<String> = bound
+            .get_config_dependency_violations()
+            .into_iter()
+            .filter(|v| v.contains("IDENTITY_DATE"))
+            .collect();
+        assert!(ok_violations.is_empty(), "{ok_violations:?}");
+        assert!(!Config::new().get_transform_identity_date_columns());
     }
 
     #[test]

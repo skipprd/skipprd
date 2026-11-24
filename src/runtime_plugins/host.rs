@@ -1371,6 +1371,7 @@ fn runtime_execution_context(
             time_partition_granularity,
             time_partition_prefix,
             batch_time_fields,
+            identity_date_columns: config.get_transform_identity_date_columns(),
             format: {
                 let pipeline_type = binding.format_pipeline(
                     config

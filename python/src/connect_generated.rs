@@ -1341,6 +1341,10 @@ pub struct PyTransform {
     #[pyo3(get)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_time_unit: Option<PyBatchTimeUnit>,
+    #[doc = "Iceberg: materialize UTC `year`/`month`/`day` (and `hour`) int columns and identity-partition them. Default false (`TRANSFORM_IDENTITY_DATE_COLUMNS`): hidden time transform.\n\nYAML key `identity_date_columns`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_date_columns: Option<bool>,
     #[doc = "Flatten nested objects into underscore-separated columns (`contact_name`). Default false (`TRANSFORM_FLATTEN_EVENTS`).\n\nYAML key `flatten_events`."]
     #[pyo3(get)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1386,13 +1390,14 @@ pub struct PyTransform {
 #[pymethods]
 impl PyTransform {
     #[new]
-    #[doc = "How source records are namespaced, partitioned, flattened, and ordered before the sink.\n\nArgs:\n    event_time: Event-time column (FieldId after bind). YAML alias `batch_time_fields`.\n    watermark_delay: Watermark delay parsed at the edge to Duration (`5 minutes`).\n    compute: Declared compute. SQL/SDL items are `{name, type, value}`. `type: py` is `{name, path, handler}`. Journaled as `ComputeKind`.\n    batch_time_unit: Time-partition granularity: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`.\n    flatten_events: Flatten nested objects into underscore-separated columns (`contact_name`). Default false (`TRANSFORM_FLATTEN_EVENTS`).\n    record_field_path: JSON pointer/path to the array of records inside each source object. Unset means the object is the record.\n    batch_partition_fields: Hive-style partition columns. Comma-separated; nested paths use dots (`country,product.category`).\n    partition_allowed_values: Allowed values for partition columns. Records outside this set are dropped.\n    namespace_fields: Fields that split records into schemas/tables. Each unique combination is one namespace. Comma-separated.\n    time_partition_prefix: Prefix for time-partition folder names (`p_` → `p_2026-10-08`).\n    enable_single_quote_parsing: Accept JSON that uses single quotes around strings.\n    enable_unicode_parsing: Accept JSON with unescaped Unicode.\n    batch_order_fields: Sort columns inside each Parquet file for predicate pruning. Comma-separated output names.\n    inject_fields: Static field names and JSON values merged onto each source record before ingest."]
-    #[pyo3(signature = (*, event_time = None, watermark_delay = None, compute = None, batch_time_unit = None, flatten_events = None, record_field_path = None, batch_partition_fields = None, partition_allowed_values = None, namespace_fields = None, time_partition_prefix = None, enable_single_quote_parsing = None, enable_unicode_parsing = None, batch_order_fields = None, inject_fields = None))]
+    #[doc = "How source records are namespaced, partitioned, flattened, and ordered before the sink.\n\nArgs:\n    event_time: Event-time column (FieldId after bind). YAML alias `batch_time_fields`.\n    watermark_delay: Watermark delay parsed at the edge to Duration (`5 minutes`).\n    compute: Declared compute. SQL/SDL items are `{name, type, value}`. `type: py` is `{name, path, handler}`. Journaled as `ComputeKind`.\n    batch_time_unit: Time-partition granularity: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`.\n    identity_date_columns: Iceberg: materialize UTC `year`/`month`/`day` (and `hour`) int columns and identity-partition them. Default false (`TRANSFORM_IDENTITY_DATE_COLUMNS`): hidden time transform.\n    flatten_events: Flatten nested objects into underscore-separated columns (`contact_name`). Default false (`TRANSFORM_FLATTEN_EVENTS`).\n    record_field_path: JSON pointer/path to the array of records inside each source object. Unset means the object is the record.\n    batch_partition_fields: Hive-style partition columns. Comma-separated; nested paths use dots (`country,product.category`).\n    partition_allowed_values: Allowed values for partition columns. Records outside this set are dropped.\n    namespace_fields: Fields that split records into schemas/tables. Each unique combination is one namespace. Comma-separated.\n    time_partition_prefix: Prefix for time-partition folder names (`p_` → `p_2026-10-08`).\n    enable_single_quote_parsing: Accept JSON that uses single quotes around strings.\n    enable_unicode_parsing: Accept JSON with unescaped Unicode.\n    batch_order_fields: Sort columns inside each Parquet file for predicate pruning. Comma-separated output names.\n    inject_fields: Static field names and JSON values merged onto each source record before ingest."]
+    #[pyo3(signature = (*, event_time = None, watermark_delay = None, compute = None, batch_time_unit = None, identity_date_columns = None, flatten_events = None, record_field_path = None, batch_partition_fields = None, partition_allowed_values = None, namespace_fields = None, time_partition_prefix = None, enable_single_quote_parsing = None, enable_unicode_parsing = None, batch_order_fields = None, inject_fields = None))]
     fn new(
         event_time: Option<String>,
         watermark_delay: Option<String>,
         compute: Option<Vec<PyComputeItem>>,
         batch_time_unit: Option<PyBatchTimeUnit>,
+        identity_date_columns: Option<bool>,
         flatten_events: Option<bool>,
         record_field_path: Option<String>,
         batch_partition_fields: Option<String>,
@@ -1409,6 +1414,7 @@ impl PyTransform {
             watermark_delay,
             compute,
             batch_time_unit,
+            identity_date_columns,
             flatten_events,
             record_field_path,
             batch_partition_fields,

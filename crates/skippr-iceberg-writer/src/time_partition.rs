@@ -1,6 +1,8 @@
 use std::io;
 use std::sync::Arc;
 
+use chrono::{Datelike, Timelike};
+
 use arrow::array::{
     Array, Date32Array, Date64Array, Decimal128Array, Float32Array, Float64Array, Int32Array,
     Int64Array, LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
@@ -57,7 +59,28 @@ pub(crate) fn require_homogeneous_iceberg_partitions(
             .any(|field| !field.trim().is_empty())
 }
 
-/// Identity `batch_partition_fields` first, then one hidden time transform.
+pub(crate) fn identity_date_column_names(unit: &str) -> Result<Vec<&'static str>, io::Error> {
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "year" => Ok(vec!["year"]),
+        "month" => Ok(vec!["year", "month"]),
+        "day" => Ok(vec!["year", "month", "day"]),
+        "hour" => Ok(vec!["year", "month", "day", "hour"]),
+        "minute" => Err(io::Error::other(
+            "Iceberg has no minute() transform; unset batch_time_unit or use year, month, day, or hour",
+        )),
+        other if other.is_empty() => Err(io::Error::other("Iceberg time partition unit is empty")),
+        other => Err(io::Error::other(format!(
+            "unsupported Iceberg batch_time_unit '{other}'"
+        ))),
+    }
+}
+
+pub(crate) fn layout_uses_identity_date_columns(layout: &RuntimeOutputLayout) -> bool {
+    layout.identity_date_columns && layout_has_iceberg_time_partition(layout)
+}
+
+/// Identity `batch_partition_fields` first, then either identity calendar ints
+/// (`identity_date_columns`) or one hidden time transform.
 /// Unset unit and identity fields: OTLP `hour`/`service_name`/`tenant_id` when all three exist, else unpartitioned.
 pub fn layout_partition_spec(
     schema: &Schema,
@@ -92,20 +115,34 @@ pub fn layout_partition_spec(
             .as_deref()
             .map(str::trim)
             .unwrap_or_default();
-        let transform = iceberg_time_transform(unit)?;
-        let source =
-            first_present_time_field(schema, &layout.batch_time_fields).ok_or_else(|| {
-                io::Error::other(format!(
-                    "Iceberg time partition field [{}] is not in the table schema",
-                    layout.batch_time_fields.join(", ")
-                ))
-            })?;
-        fail_closed_time_source(&source.field_type, transform, &source.name)?;
-        let part_name = format!("{}_{unit}", source.name);
-        builder = builder
-            .add_partition_field(source.id, part_name, transform)
-            .map_err(|err| io::Error::other(err.to_string()))?;
-        added += 1;
+        if layout.identity_date_columns {
+            for name in identity_date_column_names(unit)? {
+                let field = schema.field_by_name(name).ok_or_else(|| {
+                    io::Error::other(format!(
+                        "Iceberg identity date column '{name}' is not in the table schema"
+                    ))
+                })?;
+                builder = builder
+                    .add_partition_field(field.id, name, Transform::Identity)
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                added += 1;
+            }
+        } else {
+            let transform = iceberg_time_transform(unit)?;
+            let source =
+                first_present_time_field(schema, &layout.batch_time_fields).ok_or_else(|| {
+                    io::Error::other(format!(
+                        "Iceberg time partition field [{}] is not in the table schema",
+                        layout.batch_time_fields.join(", ")
+                    ))
+                })?;
+            fail_closed_time_source(&source.field_type, transform, &source.name)?;
+            let part_name = format!("{}_{unit}", source.name);
+            builder = builder
+                .add_partition_field(source.id, part_name, transform)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            added += 1;
+        }
     }
 
     if added == 0 {
@@ -120,6 +157,20 @@ pub(crate) fn live_spec_matches_layout(
     layout: &RuntimeOutputLayout,
     deadletter: bool,
 ) -> Result<bool, io::Error> {
+    if layout_uses_identity_date_columns(layout) {
+        let unit = layout
+            .time_partition_granularity
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        let names = identity_date_column_names(unit)?;
+        if names
+            .iter()
+            .any(|name| schema.field_by_name(name).is_none())
+        {
+            return Ok(false);
+        }
+    }
     let desired = layout_partition_spec(schema, layout, deadletter)?;
     let desired_fields: Vec<(i32, Transform)> = match desired {
         None => Vec::new(),
@@ -192,7 +243,8 @@ pub(crate) fn resolve_schema_field<'a>(
         .find_map(|name| schema.field_by_name(&name).map(|field| field.as_ref()))
 }
 
-/// Coerce the event-time column to timestamp micros. Does not materialize calendar ints.
+/// Coerce the event-time column to timestamp micros. When `identity_date_columns`
+/// is set, also materialize UTC calendar int columns.
 pub(crate) fn stamp_time_partition_columns(
     batch: RecordBatch,
     layout: &RuntimeOutputLayout,
@@ -206,17 +258,23 @@ pub(crate) fn stamp_time_partition_columns(
         .as_deref()
         .map(str::trim)
         .unwrap_or_default();
-    let transform = iceberg_time_transform(unit)?;
-    let source =
-        first_present_time_field(iceberg_schema, &layout.batch_time_fields).ok_or_else(|| {
-            io::Error::other(format!(
-                "{SPEC_MISMATCH_RECREATE} (missing time field [{}])",
-                layout.batch_time_fields.join(", ")
-            ))
-        })?;
-    fail_closed_time_source(&source.field_type, transform, &source.name)?;
+    if !layout.identity_date_columns {
+        let transform = iceberg_time_transform(unit)?;
+        let source =
+            first_present_time_field(iceberg_schema, &layout.batch_time_fields).ok_or_else(|| {
+                io::Error::other(format!(
+                    "{SPEC_MISMATCH_RECREATE} (missing time field [{}])",
+                    layout.batch_time_fields.join(", ")
+                ))
+            })?;
+        fail_closed_time_source(&source.field_type, transform, &source.name)?;
+    }
     if batch.num_rows() == 0 {
-        return coerce_event_time_to_timestamp(batch, &layout.batch_time_fields);
+        let batch = coerce_event_time_to_timestamp(batch, &layout.batch_time_fields)?;
+        if layout.identity_date_columns {
+            return attach_identity_date_columns(batch, &identity_date_column_names(unit)?, &[]);
+        }
+        return Ok(batch);
     }
     for row in 0..batch.num_rows() {
         if event_time_posix_seconds(&batch, &layout.batch_time_fields, row).is_none() {
@@ -226,7 +284,79 @@ pub(crate) fn stamp_time_partition_columns(
             )));
         }
     }
-    coerce_event_time_to_timestamp(batch, &layout.batch_time_fields)
+    let batch = coerce_event_time_to_timestamp(batch, &layout.batch_time_fields)?;
+    if !layout.identity_date_columns {
+        return Ok(batch);
+    }
+    let names = identity_date_column_names(unit)?;
+    let mut parts: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        let secs = event_time_posix_seconds(&batch, &layout.batch_time_fields, row).ok_or_else(
+            || {
+                io::Error::other(format!(
+                    "missing or unresolvable event time in configured batch_time_fields [{}]",
+                    layout.batch_time_fields.join(", ")
+                ))
+            },
+        )?;
+        parts.push(utc_ymdh(secs)?);
+    }
+    attach_identity_date_columns(batch, &names, &parts)
+}
+
+fn utc_ymdh(posix_seconds: i64) -> Result<(i32, i32, i32, i32), io::Error> {
+    let dt = chrono::DateTime::from_timestamp(posix_seconds, 0).ok_or_else(|| {
+        io::Error::other(format!("event time {posix_seconds} is not a UTC timestamp"))
+    })?;
+    Ok((
+        dt.year(),
+        dt.month() as i32,
+        dt.day() as i32,
+        dt.hour() as i32,
+    ))
+}
+
+fn attach_identity_date_columns(
+    batch: RecordBatch,
+    names: &[&str],
+    parts: &[(i32, i32, i32, i32)],
+) -> Result<RecordBatch, io::Error> {
+    let schema = batch.schema();
+    let mut fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .filter(|field| !names.contains(&field.name().as_str()))
+        .map(|field| field.as_ref().clone())
+        .collect();
+    let mut columns: Vec<Arc<dyn Array>> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| !names.contains(&field.name().as_str()))
+        .map(|(idx, _)| batch.column(idx).clone())
+        .collect();
+    for name in names {
+        let values: Vec<Option<i32>> = if parts.is_empty() {
+            Vec::new()
+        } else {
+            parts
+                .iter()
+                .map(|part| {
+                    Some(match *name {
+                        "year" => part.0,
+                        "month" => part.1,
+                        "day" => part.2,
+                        "hour" => part.3,
+                        _ => 0,
+                    })
+                })
+                .collect()
+        };
+        fields.push(Field::new(*name, DataType::Int32, true));
+        columns.push(Arc::new(Int32Array::from(values)));
+    }
+    RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)
+        .map_err(|err| io::Error::other(err.to_string()))
 }
 
 fn coerce_event_time_to_timestamp(
@@ -418,6 +548,29 @@ mod tests {
             batch_time_fields: fields.iter().map(|field| (*field).to_string()).collect(),
             ..RuntimeOutputLayout::default()
         }
+    }
+
+    fn identity_day_layout(fields: &[&str]) -> RuntimeOutputLayout {
+        RuntimeOutputLayout {
+            time_partition_granularity: Some("day".into()),
+            batch_time_fields: fields.iter().map(|field| (*field).to_string()).collect(),
+            identity_date_columns: true,
+            ..RuntimeOutputLayout::default()
+        }
+    }
+
+    fn ymd_schema(time_name: &str) -> Schema {
+        Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::required(1, time_name, Type::Primitive(PrimitiveType::Timestamp))
+                    .into(),
+                NestedField::new(2, "year", Type::Primitive(PrimitiveType::Int), false).into(),
+                NestedField::new(3, "month", Type::Primitive(PrimitiveType::Int), false).into(),
+                NestedField::new(4, "day", Type::Primitive(PrimitiveType::Int), false).into(),
+            ])
+            .build()
+            .unwrap()
     }
 
     fn layout_unit(unit: &str, fields: &[&str]) -> RuntimeOutputLayout {
@@ -780,6 +933,92 @@ mod tests {
         let err =
             stamp_time_partition_columns(batch, &day_layout(&["event_ts"]), &schema).unwrap_err();
         assert!(err.to_string().contains("batch_time_fields [event_ts]"));
+    }
+
+    #[test]
+    fn identity_day_spec_is_year_month_day_identity() {
+        let schema = ymd_schema("event_ts");
+        let spec = layout_partition_spec(&schema, &identity_day_layout(&["event_ts"]), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(spec.fields().len(), 3);
+        assert!(spec
+            .fields()
+            .iter()
+            .all(|field| field.transform == Transform::Identity));
+        assert_eq!(spec.fields()[0].name, "year");
+        assert_eq!(spec.fields()[1].name, "month");
+        assert_eq!(spec.fields()[2].name, "day");
+        assert_eq!(spec.fields()[0].source_id, 2);
+        assert_eq!(spec.fields()[1].source_id, 3);
+        assert_eq!(spec.fields()[2].source_id, 4);
+    }
+
+    #[test]
+    fn identity_day_live_spec_matches() {
+        let schema = ymd_schema("event_ts");
+        let live = vec![
+            (2, Transform::Identity),
+            (3, Transform::Identity),
+            (4, Transform::Identity),
+        ];
+        assert!(
+            live_spec_matches_layout(&schema, &live, &identity_day_layout(&["event_ts"]), false)
+                .unwrap()
+        );
+        assert!(
+            !live_spec_matches_layout(&schema, &live, &day_layout(&["event_ts"]), false).unwrap()
+        );
+    }
+
+    #[test]
+    fn identity_day_missing_calendar_columns_is_mismatch_not_error() {
+        let schema = ts_schema("event_ts");
+        assert!(
+            !live_spec_matches_layout(
+                &schema,
+                &[(1, Transform::Day)],
+                &identity_day_layout(&["event_ts"]),
+                false
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn stamp_identity_day_materializes_utc_calendar_ints() {
+        let posix = 1_794_063_845i64; // 2026-11-07 15:04:05 UTC
+        let batch = RecordBatch::try_from_iter(vec![(
+            "event_ts",
+            Arc::new(Int64Array::from(vec![posix])) as ArrayRef,
+        )])
+        .unwrap();
+        let schema = ymd_schema("event_ts");
+        let stamped =
+            stamp_time_partition_columns(batch, &identity_day_layout(&["event_ts"]), &schema)
+                .unwrap();
+        let year = stamped
+            .column_by_name("year")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let month = stamped
+            .column_by_name("month")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let day = stamped
+            .column_by_name("day")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(year.value(0), 2026);
+        assert_eq!(month.value(0), 11);
+        assert_eq!(day.value(0), 7);
+        assert!(stamped.column_by_name("hour").is_none());
     }
 
     #[test]

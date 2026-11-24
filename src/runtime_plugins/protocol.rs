@@ -292,9 +292,14 @@ pub struct RuntimeOutputLayout {
     #[serde(default)]
     pub format: Option<OutputFormat>,
     /// Event-time field names from `transform.batch_time_fields` (comma-split, trimmed).
-    /// Empty means unset. Iceberg writers apply one hidden time transform from `time_partition_granularity`.
+    /// Empty means unset. Iceberg writers apply one hidden time transform from `time_partition_granularity`
+    /// unless `identity_date_columns` is set.
     #[serde(default)]
     pub batch_time_fields: Vec<String>,
+    /// When true, Iceberg materializes UTC `year`/`month`/`day` (and `hour`) int columns
+    /// and identity-partitions them instead of a hidden time transform.
+    #[serde(default)]
+    pub identity_date_columns: bool,
 }
 
 impl RuntimeOutputLayout {
