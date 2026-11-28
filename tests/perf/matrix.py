@@ -28,14 +28,13 @@ CDC_PIPELINES = {
 }
 CDC_TABLES = {
     "pg": "postgres_skipprlake_cdc.postgres_orders",
-    "mysql": "mysql_skipprlake_cdc.orders",
+    "mysql": "mysql_skipprlake_cdc.mysql_orders",
     "ddb": "dynamodb_skipprlake_cdc.dynamodb_skipprlake_cdc",
 }
 # ALTER TABLE pipeline.namespace looks up metadata by the ident after the dot.
-# MySQL snapshot namespaces are mysql.{db}.{schema}.{table} with dots folded to _.
 CDC_ALTER_TABLES = {
     "pg": "postgres_skipprlake_cdc.postgres_orders",
-    "mysql": "mysql_skipprlake_cdc.mysql_skippr_cdc_skippr_cdc_orders",
+    "mysql": "mysql_skipprlake_cdc.mysql_orders",
     "ddb": "dynamodb_skipprlake_cdc.dynamodb_skipprlake_cdc",
 }
 CDC_CASE_SQL = {

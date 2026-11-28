@@ -119,7 +119,7 @@ impl DataSourceMysqlPlugin {
         batch_rows: usize,
     ) -> std::io::Result<()> {
         let ingest_config = runtime_child_config();
-        let namespace = format!("mysql.{}.{}.{}", db_name, schema, table);
+        let namespace = mysql_table_namespace(table);
         let source_uri = format!("mysql://{}/{}", db_name, table_fq);
         let q_schema = quote_mysql_ident(schema);
         let q_table = quote_mysql_ident(table);
@@ -809,7 +809,7 @@ impl DataSourceMysqlPlugin {
             let event_id = format!("{}:{}", binlog_file, log_pos).into_bytes();
 
             let offset_key = OffsetKey {
-                namespace: format!("mysql:{}.{}.{}", db_name, tme_db, tme_table),
+                namespace: mysql_table_namespace(&tme_table),
                 partition: fq_table.clone(),
             };
 
@@ -1033,6 +1033,10 @@ fn idle_remaining(idle: Duration, since_data: Duration) -> Option<Duration> {
     idle.checked_sub(since_data).filter(|left| !left.is_zero())
 }
 
+fn mysql_table_namespace(table: &str) -> String {
+    format!("mysql.{table}")
+}
+
 fn require_table_map<T>(tme: Option<T>, table_id: u64) -> io::Result<T> {
     tme.ok_or_else(|| {
         io::Error::other(format!(
@@ -1103,6 +1107,11 @@ mod tests {
         let prod = src.split("#[cfg(test)]").next().expect("production source");
         assert!(prod.contains("START TRANSACTION WITH CONSISTENT SNAPSHOT"));
         assert!(!prod.contains(".expect(\"builder\")"));
+        assert_eq!(mysql_table_namespace("orders"), "mysql.orders");
+        assert!(prod.contains("mysql_table_namespace(table)"));
+        assert!(prod.contains("mysql_table_namespace(&tme_table)"));
+        assert!(!prod.contains("mysql.{}.{}.{}"));
+        assert!(!prod.contains("mysql:{}.{}.{}"));
         assert!(!prod.contains("JoinSet"));
         assert!(!prod.contains("consistent_snapshot: false"));
         assert!(!prod.contains("from_utf8_lossy"));

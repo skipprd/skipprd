@@ -630,9 +630,9 @@ class PerfDbRunnerContractTests(unittest.TestCase):
     def test_cdc_mysql_migrate_uses_folded_snapshot_namespace(self) -> None:
         self.assertEqual(
             CDC_ALTER_TABLES["mysql"],
-            "mysql_skipprlake_cdc.mysql_skippr_cdc_skippr_cdc_orders",
+            "mysql_skipprlake_cdc.mysql_orders",
         )
-        self.assertEqual(CDC_TABLES["mysql"], "mysql_skipprlake_cdc.orders")
+        self.assertEqual(CDC_TABLES["mysql"], "mysql_skipprlake_cdc.mysql_orders")
         run_cdc = (HARNESS_DIR / "query.py").read_text(encoding="utf-8")
         run_cdc = run_cdc.split("def run_query_after_cdc")[1]
         self.assertIn("CDC_ALTER_TABLES[source]", run_cdc)

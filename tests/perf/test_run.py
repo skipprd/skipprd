@@ -1157,7 +1157,7 @@ class PerfWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("if: always() && needs.linux_profile.result != 'skipped'", text)
         self.assertIn("ingest-slow-flatten-duckdb", text)
         self.assertIn("analyze.py", text)
-        self.assertIn("python3 -m pip install --quiet boto3", text)
+        self.assertIn("python3 -m pip install --quiet boto3 kafka-python lz4", text)
         self.assertIn("-p skippr-plugin-data-source-file", text)
         self.assertIn("-p skippr-plugin-data-source-stdin", text)
         self.assertRegex(
