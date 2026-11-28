@@ -131,6 +131,14 @@ enum MonitorMsg {
     Stop,
 }
 
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
 /// Create an ingest thread pool, backing off thread count when the OS returns EAGAIN.
 fn build_ingest_thread_pool(requested: usize) -> (ThreadPool, usize) {
     let requested = requested.max(1);
@@ -2730,13 +2738,14 @@ impl Ingest {
                                             submit_id,
                                         );
                                     }));
-                                if result.is_err() {
+                                if let Err(payload) = result {
+                                    let detail = panic_message(payload.as_ref());
                                     error!(
-                                        "Queued ingest task panicked; forcing completion signal"
+                                        "Queued ingest task panicked; forcing completion signal: {detail}"
                                     );
                                     crate::buffer::wal_writer::fail_request(
                                         submit_id,
-                                        "queued ingest task panicked",
+                                        format!("queued ingest task panicked: {detail}"),
                                     );
                                 }
                                 let _ = tx.send(MonitorMsg::Completed(completed_bytes));
@@ -3157,11 +3166,14 @@ impl Ingest {
                                 submit_id,
                             );
                         }));
-                        if result.is_err() {
-                            error!("Active ingest task panicked; forcing completion signal");
+                        if let Err(payload) = result {
+                            let detail = panic_message(payload.as_ref());
+                            error!(
+                                "Active ingest task panicked; forcing completion signal: {detail}"
+                            );
                             crate::buffer::wal_writer::fail_request(
                                 submit_id,
-                                "active ingest task panicked",
+                                format!("active ingest task panicked: {detail}"),
                             );
                         }
                         let _ = tx.send(MonitorMsg::Completed(completed_bytes));
@@ -6237,6 +6249,16 @@ mod stats_integration_tests {
 #[cfg(test)]
 mod storage_key_tests {
     use super::*;
+
+    #[test]
+    fn panic_message_forwards_str_and_string() {
+        assert_eq!(panic_message(&"builder"), "builder");
+        assert_eq!(panic_message(&"tracked".to_string()), "tracked");
+        assert_eq!(panic_message(&42u32), "unknown panic");
+        let prod = include_str!("ingest_work.rs");
+        assert!(prod.contains("active ingest task panicked: {detail}"));
+        assert!(prod.contains("queued ingest task panicked: {detail}"));
+    }
 
     #[test]
     fn storage_namespace_sanitizes_special_chars() {

@@ -7,7 +7,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use pgwire_replication::{ReplicationClient, ReplicationConfig, ReplicationEvent};
 use serde_derive::{Deserialize, Serialize};
-use tokio_postgres::NoTls;
 use tracing::info;
 
 use crate::arrow_rows::PgArrowBuilder;
@@ -360,9 +359,7 @@ impl DataSourcePostgresPlugin {
         if let Some(ref configured) = self.config.tables {
             return Ok(configured.clone());
         }
-        let (client, conn) = tokio_postgres::connect(conn_str, NoTls)
-            .await
-            .map_err(|err| io::Error::other(err.to_string()))?;
+        let (client, conn) = snapshot::connect(conn_str).await?;
         tokio::spawn(async move {
             if let Err(err) = conn.await {
                 tracing::error!("Postgres catalog connection error: {err}");
@@ -390,9 +387,7 @@ impl DataSourcePostgresPlugin {
         let slot_name = self.slot_name();
         let pub_name = self.publication_name();
 
-        let (ddl_client, ddl_conn) = tokio_postgres::connect(&conn_str, NoTls)
-            .await
-            .map_err(|err| io::Error::other(err.to_string()))?;
+        let (ddl_client, ddl_conn) = snapshot::connect(&conn_str).await?;
         tokio::spawn(async move {
             if let Err(err) = ddl_conn.await {
                 tracing::error!("Postgres DDL connection error: {}", err);
@@ -456,8 +451,6 @@ impl DataSourcePostgresPlugin {
                     None
                 };
                 (lsn_val, exported)
-            } else if should_run_snapshot {
-                create_logical_slot_export_snapshot(&conn_str, &slot_name).await?
             } else {
                 let slot_row = ddl_client
                     .query_one(
@@ -476,7 +469,12 @@ impl DataSourcePostgresPlugin {
                     "Runtime Postgres CDC: created slot {} at LSN {} ({})",
                     slot_name, consistent_point, lsn_val
                 );
-                (lsn_val, None)
+                let exported = if should_run_snapshot {
+                    Some(snapshot::export_repeatable_snapshot(&conn_str).await?)
+                } else {
+                    None
+                };
+                (lsn_val, exported)
             }
         };
 
@@ -749,69 +747,6 @@ fn idle_remaining(idle: Duration, since_data: Duration) -> Option<Duration> {
     idle.checked_sub(since_data).filter(|left| !left.is_zero())
 }
 
-async fn create_logical_slot_export_snapshot(
-    conn_str: &str,
-    slot_name: &str,
-) -> io::Result<(u64, Option<snapshot::ExportedSnapshot>)> {
-    if slot_name.is_empty()
-        || !slot_name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Postgres replication slot name {slot_name:?} is not a valid identifier"),
-        ));
-    }
-    let repl_str = format!("{conn_str} replication=database");
-    let (client, conn) = tokio_postgres::connect(&repl_str, NoTls)
-        .await
-        .map_err(|err| io::Error::other(err.to_string()))?;
-    tokio::spawn(async move {
-        if let Err(err) = conn.await {
-            tracing::error!("Postgres replication slot connection error: {err}");
-        }
-    });
-    let messages = client
-        .simple_query(&format!(
-            "CREATE_REPLICATION_SLOT {slot_name} LOGICAL pgoutput EXPORT_SNAPSHOT"
-        ))
-        .await
-        .map_err(|err| {
-            io::Error::other(format!(
-                "creating Postgres logical replication slot {slot_name} with EXPORT_SNAPSHOT failed: {err:?}"
-            ))
-        })?;
-    let mut snapshot_name = None;
-    let mut consistent_point = None;
-    for message in messages {
-        if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
-            snapshot_name = row.get("snapshot_name").map(str::to_string);
-            consistent_point = row.get("consistent_point").map(str::to_string);
-        }
-    }
-    let snapshot_name = snapshot_name.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("CREATE_REPLICATION_SLOT {slot_name} did not return snapshot_name"),
-        )
-    })?;
-    let consistent_point = consistent_point.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("CREATE_REPLICATION_SLOT {slot_name} did not return consistent_point"),
-        )
-    })?;
-    let lsn_val = parse_pg_lsn(&consistent_point)?;
-    info!(
-        "Runtime Postgres CDC: created slot {slot_name} at LSN {consistent_point} ({lsn_val}) snapshot {snapshot_name}"
-    );
-    Ok((
-        lsn_val,
-        Some(snapshot::ExportedSnapshot::hold(snapshot_name, client)),
-    ))
-}
-
 fn cdc_relation<'a>(
     relation_map: &'a HashMap<u32, (String, Vec<PgColumn>)>,
     oid: u32,
@@ -903,6 +838,23 @@ mod tests {
         assert!(cs.contains("dbname=skippr_cdc"), "{cs}");
         assert!(!cs.contains("password="), "{cs}");
         assert_ne!(cs, "");
+        let prod = include_str!("source.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(
+            !prod.contains("tokio_postgres::connect"),
+            "Postgres connects must go through snapshot::connect so parse errors include libpq="
+        );
+        assert!(
+            !prod.contains("replication=database"),
+            "tokio-postgres Config rejects replication= as unknown option"
+        );
+        assert!(
+            !prod.contains("CREATE_REPLICATION_SLOT"),
+            "slot create is SQL pg_create_logical_replication_slot on a normal connection"
+        );
+        assert!(prod.contains("pg_create_logical_replication_slot"));
     }
 
     #[test]

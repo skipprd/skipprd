@@ -235,6 +235,12 @@ def time_prefix() -> list[str]:
     return [str(time_bin), "-v"]
 
 
+def command_error_detail(text: str) -> str:
+    """Keep skipprd/plugin lines. Drop `/usr/bin/time -v` tab-indented stats."""
+    body = [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("\t")]
+    return "\n".join(body[-20:])[:2000]
+
+
 def run_logged(
     cmd: list[str],
     *,
@@ -269,8 +275,7 @@ def run_logged(
     text = combined.decode("utf-8", errors="replace")
     sys.stdout.write(text)
     if proc.returncode != 0:
-        tail = "\n".join(text.strip().splitlines()[-12:])[:2000]
-        raise PerfError(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{tail}")
+        raise PerfError(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{command_error_detail(text)}")
     return text
 
 
@@ -347,6 +352,7 @@ def write_skippr_yml(
             extra_transform += "      compute:\n" + "".join(compute_items)
         if sink == "kafka":
             extra_transform += "      batch_time_fields: occurred_at\n"
+            extra_transform += "      batch_time_unit: day\n"
         transform_yaml = f"    transform:\n{flatten_yaml}{extra_transform}"
         pipeline_type = ""
     if source_kind == "File":

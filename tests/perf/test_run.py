@@ -544,6 +544,7 @@ class FileParquetYamlTests(unittest.TestCase):
             self.assertIn("topic: events", kafka_sink_text)
             self.assertIn("format: json", kafka_sink_text)
             self.assertIn("batch_time_fields: occurred_at", kafka_sink_text)
+            self.assertIn("batch_time_unit: day", kafka_sink_text)
             pg_yml = Path(tmp) / "pg.yml"
             write_skippr_yml(
                 pg_yml,
@@ -1259,7 +1260,7 @@ class PerfWorkflowContractTests(unittest.TestCase):
     def test_run_logged_includes_stderr_in_perf_error(self) -> None:
         import os
 
-        from run import PerfError, run_logged
+        from run import PerfError, command_error_detail, run_logged
 
         with self.assertRaises(PerfError) as ctx:
             run_logged(
@@ -1268,6 +1269,13 @@ class PerfWorkflowContractTests(unittest.TestCase):
                 timeout=5,
             )
         self.assertIn("kafka-sink-wal-event-time", str(ctx.exception))
+        mixed = (
+            "skippr-plugin-data-sink-kafka: Kafka sink row has no WAL event time\n"
+            "\tMajor (requiring I/O) page faults: 0\n"
+            "\tExit status: 1\n"
+        )
+        self.assertIn("WAL event time", command_error_detail(mixed))
+        self.assertNotIn("page faults", command_error_detail(mixed))
 
 
 if __name__ == "__main__":

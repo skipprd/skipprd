@@ -261,7 +261,9 @@ impl DataSourceMysqlPlugin {
             if builder.is_none() {
                 builder = Some(MysqlArrowBuilder::from_columns(row.columns_ref())?);
             }
-            let sink = builder.as_mut().expect("builder");
+            let sink = builder.as_mut().ok_or_else(|| {
+                std::io::Error::other("MySQL snapshot Arrow builder missing after first row")
+            })?;
             sink.append_row(&row)?;
             if sink.rows() >= batch_rows {
                 Self::flush_arrow(
@@ -1100,6 +1102,7 @@ mod tests {
         let src = include_str!("mysql.rs");
         let prod = src.split("#[cfg(test)]").next().expect("production source");
         assert!(prod.contains("START TRANSACTION WITH CONSISTENT SNAPSHOT"));
+        assert!(!prod.contains(".expect(\"builder\")"));
         assert!(!prod.contains("JoinSet"));
         assert!(!prod.contains("consistent_snapshot: false"));
         assert!(!prod.contains("from_utf8_lossy"));

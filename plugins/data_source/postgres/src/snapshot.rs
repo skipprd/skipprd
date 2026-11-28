@@ -169,7 +169,21 @@ async fn copy_table(
     Ok(())
 }
 
-async fn connect(
+pub(crate) fn redact_libpq(conn_str: &str) -> String {
+    conn_str
+        .split_whitespace()
+        .map(|part| {
+            if part.starts_with("password=") && part.len() > "password=".len() {
+                "password=***"
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) async fn connect(
     conn_str: &str,
 ) -> io::Result<(
     Client,
@@ -177,7 +191,12 @@ async fn connect(
 )> {
     tokio_postgres::connect(conn_str, NoTls)
         .await
-        .map_err(|err| io::Error::other(err.to_string()))
+        .map_err(|err| {
+            let cause = std::error::Error::source(&err)
+                .map(|cause| format!(": {cause}"))
+                .unwrap_or_default();
+            io::Error::other(format!("{err}{cause}; libpq={}", redact_libpq(conn_str)))
+        })
 }
 
 async fn copy_range(
@@ -335,6 +354,21 @@ fn validate_snapshot_name(name: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_libpq_hides_password_and_keeps_host() {
+        assert_eq!(
+            redact_libpq(
+                "host=127.0.0.1 port=5435 user=postgres password=postgres dbname=skippr_cdc"
+            ),
+            "host=127.0.0.1 port=5435 user=postgres password=*** dbname=skippr_cdc"
+        );
+        let src = include_str!("snapshot.rs");
+        let prod = src.split("#[cfg(test)]").next().expect("production source");
+        assert!(prod.contains("libpq={}"));
+        assert!(prod.contains("redact_libpq"));
+        assert!(prod.contains("Error::source"));
+    }
 
     #[test]
     fn last_range_has_no_upper_bound() {
