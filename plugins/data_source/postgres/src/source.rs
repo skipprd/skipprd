@@ -569,7 +569,7 @@ impl DataSourcePostgresPlugin {
                 break;
             };
             match cdc_idle_kind(&event) {
-                CdcIdleKind::Heartbeat => continue,
+                CdcIdleKind::Heartbeat => {}
                 CdcIdleKind::Stop => {
                     info!("Runtime Postgres replication stream stopped");
                     break;
@@ -577,10 +577,15 @@ impl DataSourcePostgresPlugin {
                 CdcIdleKind::Data => last_data = std::time::Instant::now(),
             }
             match event {
+                ReplicationEvent::KeepAlive { .. } => continue,
+                ReplicationEvent::StoppedAt { .. } => continue,
                 ReplicationEvent::XLogData { data, wal_end, .. } => {
                     let Some(msg) = pgoutput::parse(&data)? else {
                         continue;
                     };
+                    if pgoutput_idle_kind(&msg) == CdcIdleKind::Data {
+                        last_data = std::time::Instant::now();
+                    }
 
                     match msg {
                         PgOutputMessage::Relation {
@@ -650,9 +655,6 @@ impl DataSourcePostgresPlugin {
                     client.update_applied_lsn(lsn);
                     self.store_resume_checkpoint(ctx.as_ref(), &slot_name, lsn_u64)?;
                 }
-                ReplicationEvent::KeepAlive { .. } | ReplicationEvent::StoppedAt { .. } => {
-                    unreachable!("classified before this match")
-                }
                 _ => {}
             }
         }
@@ -707,7 +709,16 @@ fn cdc_idle_kind(event: &ReplicationEvent) -> CdcIdleKind {
     match event {
         ReplicationEvent::KeepAlive { .. } => CdcIdleKind::Heartbeat,
         ReplicationEvent::StoppedAt { .. } => CdcIdleKind::Stop,
-        _ => CdcIdleKind::Data,
+        _ => CdcIdleKind::Heartbeat,
+    }
+}
+
+fn pgoutput_idle_kind(msg: &PgOutputMessage) -> CdcIdleKind {
+    match msg {
+        PgOutputMessage::Insert { .. }
+        | PgOutputMessage::Update { .. }
+        | PgOutputMessage::Delete { .. } => CdcIdleKind::Data,
+        PgOutputMessage::Relation { .. } => CdcIdleKind::Heartbeat,
     }
 }
 
@@ -892,6 +903,58 @@ mod tests {
                 lsn: Lsn::from_u64(2),
                 end_lsn: Lsn::from_u64(2),
                 commit_time_micros: 0,
+            }),
+            CdcIdleKind::Heartbeat
+        );
+        assert_eq!(
+            cdc_idle_kind(&ReplicationEvent::XLogData {
+                wal_start: Lsn::from_u64(1),
+                wal_end: Lsn::from_u64(1),
+                server_time_micros: 0,
+                data: vec![].into(),
+            }),
+            CdcIdleKind::Heartbeat
+        );
+        assert_eq!(
+            cdc_idle_kind(&ReplicationEvent::Begin {
+                final_lsn: Lsn::from_u64(1),
+                xid: 1,
+                commit_time_micros: 0,
+            }),
+            CdcIdleKind::Heartbeat
+        );
+    }
+
+    #[test]
+    fn pgoutput_row_mutations_reset_cdc_idle() {
+        assert_eq!(
+            pgoutput_idle_kind(&PgOutputMessage::Relation {
+                oid: 1,
+                schema: "public".into(),
+                name: "orders".into(),
+                columns: vec![],
+            }),
+            CdcIdleKind::Heartbeat
+        );
+        assert_eq!(
+            pgoutput_idle_kind(&PgOutputMessage::Insert {
+                oid: 1,
+                new_row: vec![],
+            }),
+            CdcIdleKind::Data
+        );
+        assert_eq!(
+            pgoutput_idle_kind(&PgOutputMessage::Update {
+                oid: 1,
+                old_row: None,
+                new_row: vec![],
+            }),
+            CdcIdleKind::Data
+        );
+        assert_eq!(
+            pgoutput_idle_kind(&PgOutputMessage::Delete {
+                oid: 1,
+                old_row: vec![],
             }),
             CdcIdleKind::Data
         );

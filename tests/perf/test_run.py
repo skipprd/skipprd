@@ -1242,6 +1242,17 @@ class PerfWorkflowContractTests(unittest.TestCase):
         self.assertIn("KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR=1", chunk)
         self.assertIn("KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1", chunk)
         self.assertIn("KAFKA_CFG_TRANSACTION_STATE_LOG_MIN_ISR=1", chunk)
+        self.assertIn("ensure_kafka_topic", chunk)
+        self.assertIn("KAFKA_SINK_TOPIC", chunk)
+
+    def test_ensure_kafka_topic_is_one_partition(self) -> None:
+        src = (HARNESS_DIR / "run.py").read_text(encoding="utf-8")
+        start = src.index("def ensure_kafka_topic")
+        chunk = src[start : src.index("\n\ndef ", start)]
+        self.assertIn("NewTopic", chunk)
+        self.assertIn("num_partitions=1", chunk)
+        self.assertIn("replication_factor=1", chunk)
+        self.assertIn("partitions_for_topic", chunk)
 
 
 if __name__ == "__main__":

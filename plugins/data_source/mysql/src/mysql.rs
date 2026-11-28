@@ -2,7 +2,7 @@ use skippr_runtime_sdk::SkipprConfig;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -719,23 +719,24 @@ impl DataSourceMysqlPlugin {
             .await
             .map_err(|e| std::io::Error::other(format!("Binlog stream open: {}", e)))?;
 
-        // MySQL binlog row-event type codes (protocol-stable).
-        const WRITE_ROWS_V1: u8 = 23;
-        const UPDATE_ROWS_V1: u8 = 24;
-        const DELETE_ROWS_V1: u8 = 25;
-        const WRITE_ROWS_V2: u8 = 30;
-        const UPDATE_ROWS_V2: u8 = 31;
-        const DELETE_ROWS_V2: u8 = 32;
         let idle_timeout = self
             .config
             .cdc_idle_timeout_seconds
             .filter(|seconds| *seconds > 0)
             .map(Duration::from_secs);
+        let mut last_data = Instant::now();
 
         // 6. Process binlog events
         loop {
             let event_result = if let Some(idle_timeout) = idle_timeout {
-                match tokio::time::timeout(idle_timeout, binlog_stream.next()).await {
+                let Some(remaining) = idle_remaining(idle_timeout, last_data.elapsed()) else {
+                    info!(
+                        "MySQL CDC idle timeout reached after {}s; stopping binlog stream",
+                        idle_timeout.as_secs()
+                    );
+                    break;
+                };
+                match tokio::time::timeout(remaining, binlog_stream.next()).await {
                     Ok(next) => next,
                     Err(_) => {
                         info!(
@@ -765,12 +766,11 @@ impl DataSourceMysqlPlugin {
             let log_pos = header.log_pos();
             let evt_raw = header.event_type_raw();
 
-            let mutation = match evt_raw {
-                WRITE_ROWS_V1 | WRITE_ROWS_V2 => MutationKind::Insert,
-                UPDATE_ROWS_V1 | UPDATE_ROWS_V2 => MutationKind::Update,
-                DELETE_ROWS_V1 | DELETE_ROWS_V2 => MutationKind::Delete,
-                _ => continue, // TableMapEvents, queries, etc. — skip
+            let mutation = match mysql_row_mutation(evt_raw) {
+                Some(kind) => kind,
+                None => continue,
             };
+            last_data = Instant::now();
 
             let event_data = match event.read_data() {
                 Ok(Some(d)) => d,
@@ -1011,6 +1011,26 @@ impl DataSource for DataSourceMysqlPlugin {
     }
 }
 
+const WRITE_ROWS_V1: u8 = 23;
+const UPDATE_ROWS_V1: u8 = 24;
+const DELETE_ROWS_V1: u8 = 25;
+const WRITE_ROWS_V2: u8 = 30;
+const UPDATE_ROWS_V2: u8 = 31;
+const DELETE_ROWS_V2: u8 = 32;
+
+fn mysql_row_mutation(evt_raw: u8) -> Option<MutationKind> {
+    match evt_raw {
+        WRITE_ROWS_V1 | WRITE_ROWS_V2 => Some(MutationKind::Insert),
+        UPDATE_ROWS_V1 | UPDATE_ROWS_V2 => Some(MutationKind::Update),
+        DELETE_ROWS_V1 | DELETE_ROWS_V2 => Some(MutationKind::Delete),
+        _ => None,
+    }
+}
+
+fn idle_remaining(idle: Duration, since_data: Duration) -> Option<Duration> {
+    idle.checked_sub(since_data).filter(|left| !left.is_zero())
+}
+
 fn require_table_map<T>(tme: Option<T>, table_id: u64) -> io::Result<T> {
     tme.ok_or_else(|| {
         io::Error::other(format!(
@@ -1022,6 +1042,31 @@ fn require_table_map<T>(tme: Option<T>, table_id: u64) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binlog_heartbeats_do_not_reset_cdc_idle() {
+        assert!(mysql_row_mutation(2).is_none(), "QUERY");
+        assert!(mysql_row_mutation(4).is_none(), "ROTATE");
+        assert!(mysql_row_mutation(19).is_none(), "TABLE_MAP");
+        assert!(mysql_row_mutation(27).is_none(), "HEARTBEAT");
+        assert!(mysql_row_mutation(33).is_none(), "GTID");
+        assert_eq!(mysql_row_mutation(23), Some(MutationKind::Insert));
+        assert_eq!(mysql_row_mutation(24), Some(MutationKind::Update));
+        assert_eq!(mysql_row_mutation(25), Some(MutationKind::Delete));
+        assert_eq!(mysql_row_mutation(30), Some(MutationKind::Insert));
+        assert_eq!(mysql_row_mutation(31), Some(MutationKind::Update));
+        assert_eq!(mysql_row_mutation(32), Some(MutationKind::Delete));
+        assert_eq!(
+            idle_remaining(Duration::from_secs(5), Duration::from_secs(5)),
+            None
+        );
+        let prod = include_str!("mysql.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(prod.contains("idle_remaining"));
+        assert!(prod.contains("mysql_row_mutation"));
+    }
 
     #[test]
     fn test_binlog_order_token_lexicographic_ordering() {

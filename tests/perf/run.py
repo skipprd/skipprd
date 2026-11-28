@@ -563,11 +563,48 @@ def start_kafka() -> str:
                 request_timeout_ms=5000,
             )
             producer.close()
-            return brokers
+            break
         except Exception as err:
             last_err = str(err)
             time.sleep(1)
-    raise PerfError(f"kafka {KAFKA_CONTAINER} did not become ready: {last_err}")
+    else:
+        raise PerfError(f"kafka {KAFKA_CONTAINER} did not become ready: {last_err}")
+    ensure_kafka_topic(brokers, KAFKA_SINK_TOPIC)
+    return brokers
+
+
+def ensure_kafka_topic(brokers: str, topic: str) -> None:
+    try:
+        from kafka import KafkaConsumer
+        from kafka.admin import KafkaAdminClient, NewTopic
+        from kafka.errors import TopicAlreadyExistsError
+    except ImportError as err:
+        raise PerfError("kafka-python is required for Kafka destination cells") from err
+    admin = KafkaAdminClient(bootstrap_servers=brokers, client_id="skippr-perf-topic")
+    try:
+        try:
+            admin.create_topics(
+                [NewTopic(name=topic, num_partitions=1, replication_factor=1)],
+                validate_only=False,
+            )
+        except TopicAlreadyExistsError:
+            pass
+    finally:
+        admin.close()
+    last_err = ""
+    for _ in range(30):
+        consumer = KafkaConsumer(bootstrap_servers=brokers, consumer_timeout_ms=2000)
+        try:
+            parts = consumer.partitions_for_topic(topic)
+            if parts:
+                return
+            last_err = f"topic {topic} has no partitions"
+        except Exception as err:
+            last_err = str(err)
+        finally:
+            consumer.close()
+        time.sleep(1)
+    raise PerfError(f"kafka topic {topic} was not ready: {last_err}")
 
 
 def stop_kafka() -> None:
