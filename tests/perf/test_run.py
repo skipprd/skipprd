@@ -1231,6 +1231,17 @@ class PerfWorkflowContractTests(unittest.TestCase):
         self.assertNotIn('"AWS_ACCESS_KEY_ID"', chunk)
         self.assertIn("def apply_ddb_local_env", src)
         self.assertIn("env.setdefault", src)
+        query = (HARNESS_DIR / "query.py").read_text(encoding="utf-8")
+        self.assertIn("apply_ddb_local_env", query)
+        self.assertNotIn("env.update(perf_run.ddb_local_env", query)
+
+    def test_start_kafka_enables_single_broker_transactions(self) -> None:
+        src = (HARNESS_DIR / "run.py").read_text(encoding="utf-8")
+        start = src.index("def start_kafka")
+        chunk = src[start : src.index("\n\ndef ", start)]
+        self.assertIn("KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR=1", chunk)
+        self.assertIn("KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1", chunk)
+        self.assertIn("KAFKA_CFG_TRANSACTION_STATE_LOG_MIN_ISR=1", chunk)
 
 
 if __name__ == "__main__":

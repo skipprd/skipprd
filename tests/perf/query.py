@@ -478,7 +478,7 @@ def run_query_after_ingest(
     try:
         perf_run.stage_plugins(config, PIPELINE, manifests)
         env = perf_run.base_env(config, data_dir, manifests)
-        env.update(perf_run.ddb_local_env(perf_run.DDB_PORT, "skippr-perf-db"))
+        perf_run.apply_ddb_local_env(env, perf_run.DDB_PORT, "skippr-perf-db")
         skipprd = perf_run.skipprd_bin()
         write_ndjson(source / "events.json", fixture_kind, rows)
         logs += perf_run.run_skipprd(
@@ -1334,7 +1334,7 @@ def run_query_after_cdc(
             )
         perf_run.stage_plugins(config, pipeline, manifests)
         env = perf_run.base_env(config, data_dir, manifests)
-        env.update(perf_run.ddb_local_env(catalog_port, catalog_tables[0]))
+        perf_run.apply_ddb_local_env(env, catalog_port, catalog_tables[0])
         skipprd = perf_run.skipprd_bin()
         sql = str(scenario["sql"])
         case = str(scenario.get("cdc_case") or "")

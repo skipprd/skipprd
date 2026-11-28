@@ -541,6 +541,12 @@ def start_kafka() -> str:
         "KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER",
         "-e",
         "KAFKA_CFG_INTER_BROKER_LISTENER_NAME=PLAINTEXT",
+        "-e",
+        "KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR=1",
+        "-e",
+        "KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1",
+        "-e",
+        "KAFKA_CFG_TRANSACTION_STATE_LOG_MIN_ISR=1",
         "bitnamilegacy/kafka:3.7",
     ]
     subprocess.run(cmd, check=True)
