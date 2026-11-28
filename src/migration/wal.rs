@@ -258,7 +258,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let handle = disk_handle(dir.path()).await;
         let before = handle.live_disk_payload_paths().unwrap()[0].clone();
-        let config = Config::new();
+        let config = Config::new().bind_pipeline("p");
 
         rewrite_live_wal(&config, &handle, "trips", &rename_price(), 0).unwrap();
 

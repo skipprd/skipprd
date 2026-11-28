@@ -146,7 +146,8 @@ impl DataSourceHttpClientPlugin {
             partition: String::new(),
         };
         let source_uri = self.config.url.clone();
-        let format = InputFormat::from_option(self.config.format.as_deref());
+        let format = InputFormat::from_option(self.config.format.as_deref())
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
         let mut groups: Vec<Vec<IngestBatch>> = Vec::new();
         if format.requires_whole_payload() {
             let bytes = payload.len();

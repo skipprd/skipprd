@@ -127,9 +127,25 @@ fn b_idle_ingest_batch_ids_do_not_align() {
 
 #[test]
 fn j_debezium_op_maps_to_mutation_kind() {
-    assert_eq!(MutationKind::from_debezium_op("c"), MutationKind::Insert);
-    assert_eq!(MutationKind::from_debezium_op("u"), MutationKind::Update);
-    assert_eq!(MutationKind::from_debezium_op("d"), MutationKind::Delete);
-    assert_eq!(MutationKind::from_debezium_op("r"), MutationKind::Snapshot);
-    assert_eq!(MutationKind::from_debezium_op("x"), MutationKind::Insert);
+    assert_eq!(
+        MutationKind::try_from_debezium_op("c").unwrap(),
+        MutationKind::Insert
+    );
+    assert_eq!(
+        MutationKind::try_from_debezium_op("u").unwrap(),
+        MutationKind::Update
+    );
+    assert_eq!(
+        MutationKind::try_from_debezium_op("d").unwrap(),
+        MutationKind::Delete
+    );
+    assert_eq!(
+        MutationKind::try_from_debezium_op("r").unwrap(),
+        MutationKind::Snapshot
+    );
+    assert!(MutationKind::try_from_debezium_op("x").is_err());
+    assert_eq!(MutationKind::Insert.as_debezium_op(), "c");
+    assert_eq!(MutationKind::Update.as_debezium_op(), "u");
+    assert_eq!(MutationKind::Delete.as_debezium_op(), "d");
+    assert_eq!(MutationKind::Snapshot.as_debezium_op(), "r");
 }

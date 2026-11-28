@@ -282,6 +282,13 @@ fn reflect_crate(crate_dir: &Path) -> Result<Option<ReflectedConfig>, String> {
             }
         }
     }
+    let serdes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/serdes");
+    for extra in ["kafka_format.rs", "stream_mode.rs"] {
+        let path = serdes.join(extra);
+        if path.exists() {
+            files.push(path);
+        }
+    }
     let mut types = TypeCatalog::default();
     let mut try_from_targets = BTreeSet::new();
     let mut plugin_struct_names = BTreeSet::new();
@@ -295,6 +302,7 @@ fn reflect_crate(crate_dir: &Path) -> Result<Option<ReflectedConfig>, String> {
             Ok(file) => file,
             Err(_) => continue,
         };
+        let deserialize_impls = deserialize_impl_targets(&parsed);
         for item in parsed.items {
             match item {
                 Item::Struct(item) => {
@@ -309,7 +317,9 @@ fn reflect_crate(crate_dir: &Path) -> Result<Option<ReflectedConfig>, String> {
                         .insert(item.ident.to_string(), reflect_struct(&item)?);
                 }
                 Item::Enum(item) => {
-                    if !has_deserialize(&item.attrs) {
+                    if !has_deserialize(&item.attrs)
+                        && !deserialize_impls.contains(&item.ident.to_string())
+                    {
                         continue;
                     }
                     types
@@ -1933,6 +1943,12 @@ mod tests {
         assert!(stub.contains("class DataSourceStripeStreamProfile:"));
         assert!(stub.contains("stream_profile: DataSourceStripeStreamProfile | None"));
         assert!(!stub.contains("TypeAlias = Literal["));
+        assert!(stub.contains("StreamConsumerMode"));
+        assert!(stub.contains("KafkaSourceFormat"));
+        assert!(stub.contains("KafkaSinkFormat"));
+        assert!(rs.contains("StreamConsumerMode"));
+        assert!(rs.contains("KafkaSourceFormat"));
+        assert!(rs.contains("KafkaSinkFormat"));
     }
 
     #[test]

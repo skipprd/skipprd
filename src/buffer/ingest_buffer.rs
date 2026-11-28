@@ -145,6 +145,8 @@ static COMPACTOR_COMMAND_TX: Lazy<
 static COMPACT_FAILURES: Lazy<DashMap<String, u32>> = Lazy::new(DashMap::new);
 
 const DEFAULT_COMPACTION_GROUP_TARGET_BYTES: u64 = 64 * 1024 * 1024;
+const SNAPSHOT_COMPACTION_GROUP_MIN_BYTES: u64 = 128 * 1024 * 1024;
+const SNAPSHOT_COMPACTION_GROUP_TARGET_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_COMPACTION_GROUP_MAX_PARTS: usize = 128;
 const DEFAULT_GROUPED_STREAM_EAGER_MAX_PARTS: usize = 16;
 const DEFAULT_GROUPED_STREAM_EAGER_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -250,6 +252,23 @@ struct CompactionWork {
     pipeline: skippr_lease::PipelineKey,
     txn: CompactionTransaction,
     entries: Vec<CompactionEntry>,
+}
+
+fn derive_compaction_sync_phase(
+    pipeline: &skippr_lease::PipelineKey,
+    cdc_ctx: Option<&crate::plugins::cdc::SyncContext>,
+) -> io::Result<crate::plugins::cdc::SyncPhase> {
+    let source_phase = crate::plugins::cdc::pipeline_ingest_phase(pipeline)
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    let phase = crate::plugins::cdc::derive_sync_phase_from_ctx(cdc_ctx, source_phase);
+    if phase == crate::plugins::cdc::SyncPhase::LiveCdc {
+        let mutations: Vec<_> = cdc_ctx
+            .map(|ctx| ctx.mutations().collect())
+            .unwrap_or_default();
+        crate::plugins::cdc::observe_pipeline_ingest_mutations(pipeline.clone(), &mutations)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+    }
+    Ok(phase)
 }
 
 impl SchedulableCompactionWork for CompactionWork {
@@ -534,7 +553,7 @@ mod work_conserving_scheduler_tests {
         assert_eq!(grown.decode_limit(), 2);
         let native =
             FlushExecutionBudget::from_snapshot(grown_snapshot, &sink_capabilities::POSTGRES);
-        assert_eq!(native.sink_limit(), grown_snapshot.sink_sessions);
+        assert_eq!(native.sink_limit(), crate::ingest::tuner::SINK_SESSIONS_MIN);
 
         let slot = FlushBudgetSlot::new(initial);
         let retune_slot = slot.clone();
@@ -1183,7 +1202,7 @@ impl Buffers {
                 }
             }
         };
-        Self::segment_cache_register(config, row.segment_id.as_str(), source, meta);
+        Self::segment_cache_register(config, row.segment_id.as_str(), source, meta)?;
         Ok(())
     }
 
@@ -1332,7 +1351,9 @@ impl Buffers {
                 &format!("persist_catalog_committed id={}", snapshot_id),
             );
         }
-        Self::segment_cache_register_from_write(config, &write_result);
+        Self::segment_cache_register_from_write(config, &write_result)
+            .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
+        Self::wake_compactor();
         if is_s3_wal(config) {
             log_wal_s3_memory_obs("after_persist_register");
         }
@@ -1826,18 +1847,7 @@ impl Buffers {
     pub(crate) const GROUPED_COMPACTION_TIMEOUT_SECS: u64 = 900;
 
     pub(crate) fn grouped_compaction_timeout() -> TokioDuration {
-        let secs = Config::getenv("WAL_GROUPED_COMPACTION_TIMEOUT_SECS", "")
-            .parse::<u64>()
-            .ok()
-            .filter(|value| *value > 0)
-            .or_else(|| {
-                Config::getenv("RUNTIME_GROUPED_COMPACTION_TIMEOUT_SECS", "")
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|value| *value > 0)
-            })
-            .unwrap_or(Self::GROUPED_COMPACTION_TIMEOUT_SECS);
-        TokioDuration::from_secs(secs)
+        TokioDuration::from_secs(Self::GROUPED_COMPACTION_TIMEOUT_SECS)
     }
 
     pub fn has_reclaimable_wal(config: &Config) -> bool {
@@ -1889,7 +1899,7 @@ impl Buffers {
         catalog_id: &str,
         source: SegmentSource,
         meta: SegmentFileMetadata,
-    ) {
+    ) -> io::Result<()> {
         let id = catalog_id.to_string();
         let source_id = source.display_name();
         let source_descriptor = Self::source_descriptor(&source);
@@ -1938,11 +1948,12 @@ impl Buffers {
         index.register_segment(
             &id,
             indexed_slices,
-            config.get_pipeline_buffer_threshold_bytes(),
+            Self::compaction_ready_byte_threshold(config)?,
             config.get_pipeline_buffer_threshold_seconds() as u64,
             Self::now_secs(),
         );
         metrics_hot::set_compaction_planner_ready_work_count(index.ready_queue_depth());
+        Ok(())
     }
 
     fn segment_cache_remove(segment_id: &str) {
@@ -2068,7 +2079,10 @@ impl Buffers {
         }
     }
 
-    fn segment_cache_register_from_write(config: &Config, result: &SegmentWriteResult) {
+    fn segment_cache_register_from_write(
+        config: &Config,
+        result: &SegmentWriteResult,
+    ) -> io::Result<()> {
         let source = match &result.location {
             SegmentWriteLocation::Disk { path } => SegmentSource::Disk(path.clone()),
             SegmentWriteLocation::S3 { key, bucket } => SegmentSource::S3 {
@@ -2078,7 +2092,7 @@ impl Buffers {
             },
         };
         let id = source.segment_id().to_string();
-        Self::segment_cache_register(config, &id, source, result.meta.clone());
+        Self::segment_cache_register(config, &id, source, result.meta.clone())
     }
 
     fn patch_manifest_semantics(
@@ -2250,7 +2264,20 @@ impl Buffers {
     ) -> Vec<CompactionWork> {
         let mut planner_metrics = CompactionPlannerMetricGuard::new();
         let now_secs = Self::now_secs();
-        let target_bytes = Self::compaction_group_target_bytes();
+        let target_bytes = match Self::compaction_group_target_for_phase(config) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                error!(error = %err, "compaction planner skipped this tick");
+                return Vec::new();
+            }
+        };
+        let ready_threshold = match Self::compaction_ready_byte_threshold(config) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                error!(error = %err, "compaction planner skipped this tick");
+                return Vec::new();
+            }
+        };
         let max_parts = Self::compaction_group_max_parts();
         let sent_stale_secs = Self::sent_manifest_stale_secs();
         let per_sink_limit = per_sink_limit.max(1);
@@ -2304,7 +2331,7 @@ impl Buffers {
             limit,
             force,
             now_secs,
-            config.get_pipeline_buffer_threshold_bytes(),
+            ready_threshold,
             config.get_pipeline_buffer_threshold_seconds() as u64,
             target_bytes,
             max_parts,
@@ -2344,6 +2371,29 @@ impl Buffers {
         .ok()
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_COMPACTION_GROUP_TARGET_BYTES)
+    }
+
+    fn snapshot_compaction_grouping(config: &Config) -> io::Result<bool> {
+        let key = crate::pipeline_backend::pipeline_key(config).map_err(io::Error::other)?;
+        Ok(crate::plugins::cdc::pipeline_ingest_phase(&key)
+            .map_err(|err| io::Error::other(err.to_string()))?
+            == crate::plugins::cdc::SourceIngestPhase::SnapshotOrFiniteBatch)
+    }
+
+    fn compaction_ready_byte_threshold(config: &Config) -> io::Result<u64> {
+        if Self::snapshot_compaction_grouping(config)? {
+            Ok(SNAPSHOT_COMPACTION_GROUP_MIN_BYTES)
+        } else {
+            Ok(config.get_pipeline_buffer_threshold_bytes())
+        }
+    }
+
+    fn compaction_group_target_for_phase(config: &Config) -> io::Result<u64> {
+        if Self::snapshot_compaction_grouping(config)? {
+            Ok(SNAPSHOT_COMPACTION_GROUP_TARGET_BYTES)
+        } else {
+            Ok(Self::compaction_group_target_bytes())
+        }
     }
 
     fn compaction_group_max_parts() -> usize {
@@ -2412,7 +2462,7 @@ impl Buffers {
                 handle.load_or_build_index_meta(&row).ok()?
             }
         };
-        Self::segment_cache_register(config, &wal_ref.segment_id, source, meta);
+        Self::segment_cache_register(config, &wal_ref.segment_id, source, meta).ok()?;
         SEGMENT_CACHE
             .get(&wal_ref.segment_id)
             .map(|cached| cached.clone())
@@ -3718,6 +3768,7 @@ impl Buffers {
         let body_len = body.len();
         let source_contract =
             crate::plugins::source_contract::namespace_source_contract(&work.txn.namespace);
+        let sync_phase = derive_compaction_sync_phase(&work.pipeline, None)?;
         let sink_ctx = crate::plugins::SinkWriteContext {
             filename: work.txn.target_filename.clone(),
             compaction_id: work.txn.id.clone(),
@@ -3732,6 +3783,7 @@ impl Buffers {
             schema_fingerprint: work.txn.schema_fingerprint.clone(),
             cdc_ctx: None,
             source_contract: source_contract.as_ref(),
+            sync_phase,
         };
         let sent_txn = work.txn.clone().mark_sent();
         Self::persist_compaction_row(config, &sent_txn).await?;
@@ -3994,6 +4046,7 @@ impl Buffers {
         );
         let source_contract =
             crate::plugins::source_contract::namespace_source_contract(&work.txn.namespace);
+        let sync_phase = derive_compaction_sync_phase(&work.pipeline, cdc_ctx.as_ref())?;
         let sink_ctx = crate::plugins::SinkWriteContext {
             filename: work.txn.target_filename.clone(),
             compaction_id: work.txn.id.clone(),
@@ -4008,6 +4061,7 @@ impl Buffers {
             schema_fingerprint: work.txn.schema_fingerprint.clone(),
             cdc_ctx: cdc_ctx.as_ref(),
             source_contract: source_contract.as_ref(),
+            sync_phase,
         };
         let grouped_ctx = crate::plugins::GroupedSinkWriteContext::try_from(sink_ctx)
             .map_err(|err| io::Error::new(io::ErrorKind::Unsupported, err))?
@@ -4743,9 +4797,10 @@ mod tests_wal_commit {
         let (_legacy_base, _guard) = setup_data_dir();
         reset_in_memory_segments();
 
-        let offsets_db = Arc::new(Offsets::init(&Config::new()).unwrap());
-        let _store = install_test_ingest_store(&Config::new(), offsets_db.clone());
-        let base = crate::buffer::wal_store::ingest_segment_dir(&Config::new())
+        let config = Config::new().bind_pipeline("wal-commit");
+        let offsets_db = Arc::new(Offsets::init(&config).unwrap());
+        let _store = install_test_ingest_store(&config, offsets_db.clone());
+        let base = crate::buffer::wal_store::ingest_segment_dir(&config)
             .expect("catalog handle installs segment dir");
         let offset_key = crate::helpers::offsets::OffsetKey {
             namespace: "ns".to_string(),
@@ -4768,17 +4823,14 @@ mod tests_wal_commit {
         };
 
         Buffers::append_batches_to_live(vec![ingest_batch]).unwrap();
-        assert_eq!(Buffers::segs_remaining(&Config::new()), 0);
+        assert_eq!(Buffers::segs_remaining(&config), 0);
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(flush_all_segments_direct(
-            &Config::new(),
-            offsets_db.clone(),
-        ))
-        .unwrap();
+        rt.block_on(flush_all_segments_direct(&config, offsets_db.clone()))
+            .unwrap();
 
         let seg_paths: Vec<PathBuf> = fs::read_dir(&base)
             .unwrap()
@@ -4859,7 +4911,7 @@ mod tests_wal_commit {
         let config = Config::new().bind_pipeline("indexed-cdc");
         let source = SegmentSource::Disk(segf.path.clone());
         let id = source.segment_id().to_string();
-        Buffers::segment_cache_register(&config, &id, source, meta);
+        Buffers::segment_cache_register(&config, &id, source, meta).unwrap();
 
         SegmentFile::reset_full_part_meta_scan_count();
         let sink = SyntheticGroupedSink::new(SyntheticGroupedBehavior::Apply);
@@ -5079,10 +5131,12 @@ mod tests_wal_commit {
         let config = Config::new().bind_pipeline("synthetic");
         let doomed_source = SegmentSource::Disk(doomed.segment_path.clone());
         let doomed_id = doomed_source.segment_id().to_string();
-        Buffers::segment_cache_register(&config, &doomed_id, doomed_source, doomed.meta.clone());
+        Buffers::segment_cache_register(&config, &doomed_id, doomed_source, doomed.meta.clone())
+            .unwrap();
         let healthy_source = SegmentSource::Disk(healthy.segment_path.clone());
         let healthy_id = healthy_source.segment_id().to_string();
-        Buffers::segment_cache_register(&config, &healthy_id, healthy_source, healthy.meta.clone());
+        Buffers::segment_cache_register(&config, &healthy_id, healthy_source, healthy.meta.clone())
+            .unwrap();
         compaction_index().install_manifests(Vec::new());
         compaction_index().upsert_manifest(doomed.work_for_sink("data_sinks.ds_datalake").txn);
         fs::remove_file(&doomed.segment_path).unwrap();
@@ -5324,8 +5378,9 @@ mod tests_wal_commit {
     fn hydrate_from_catalog_registers_live_disk_segment() {
         let (_legacy_base, _guard) = setup_data_dir();
         reset_in_memory_segments();
-        let offsets_db = Arc::new(Offsets::init(&Config::new()).unwrap());
-        let _store = install_test_ingest_store(&Config::new(), offsets_db);
+        let config = Config::new().bind_pipeline("wal-commit");
+        let offsets_db = Arc::new(Offsets::init(&config).unwrap());
+        let _store = install_test_ingest_store(&config, offsets_db);
         let handle = crate::buffer::wal_store::ingest_wal_handle().expect("handle");
         let key = PartitionKey {
             sink_ref: "out".into(),
@@ -5365,7 +5420,7 @@ mod tests_wal_commit {
             .unwrap();
         SEGMENT_CACHE.clear();
         compaction_index().clear_all();
-        Buffers::hydrate_from_catalog(&handle, &Config::new());
+        Buffers::hydrate_from_catalog(&handle, &config);
         assert!(
             SEGMENT_CACHE.contains_key("hydrate-seg"),
             "hydrate must register live catalog payloads into SEGMENT_CACHE"

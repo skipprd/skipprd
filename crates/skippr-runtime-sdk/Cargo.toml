@@ -10,6 +10,7 @@ path = "src/lib.rs"
 [dependencies]
 async-trait.workspace = true
 arrow.workspace = true
+bytes.workspace = true
 clap.workspace = true
 datafusion.workspace = true
 futures.workspace = true

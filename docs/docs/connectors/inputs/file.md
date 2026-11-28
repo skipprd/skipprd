@@ -54,7 +54,7 @@ data_sources:
 
 ## What gets synced
 
-Each file becomes records. If `path` is a directory, Skipprd reads the files in it. Progress is per file; a file that changes after a commit is read again.
+Each file becomes records. If `path` is a directory, Skipprd reads the files in it. Progress is per file; a file that changes after a commit is read again. Parquet is decoded one row group at a time as Arrow IPC; only the last chunk uses the file key, so a restart skips files Skipprd has already committed. JSON line chunks each get their own offset so a restart cannot drop the rest of the file.
 
 ## Troubleshooting
 

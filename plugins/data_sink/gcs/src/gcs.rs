@@ -108,6 +108,10 @@ impl DataSink for DataSinkGcsPlugin {
                 schema_fingerprint: String::new(),
                 cdc_ctx,
                 source_contract: None,
+                sync_phase: skippr_runtime_sdk::plugins::cdc::derive_sync_phase_from_ctx(
+                    cdc_ctx,
+                    skippr_runtime_sdk::plugins::cdc::SourceIngestPhase::LiveStream,
+                ),
             },
         )
         .await
@@ -648,6 +652,7 @@ mod tests {
                 schema_fingerprint: "schema".to_string(),
                 cdc_ctx: Some(&cdc),
                 source_contract: None,
+                sync_phase: skippr_runtime_sdk::plugins::cdc::SyncPhase::LiveCdc,
             })
             .unwrap()
         };

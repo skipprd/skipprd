@@ -25,7 +25,7 @@ plugin_name = "SkipprLake"
 
 [package.metadata.skippr-plugin.sink_capability]
 name = "SkipprLake"
-max_sessions_per_child = 1
+max_sessions_per_child = 8
 guarantee_tier = "ExactOnceCdcEligible"
 can_manage_skippr_columns = true
 can_maintain_tombstone_tables = true

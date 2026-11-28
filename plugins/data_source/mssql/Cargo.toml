@@ -8,9 +8,11 @@ name = "skippr-plugin-data-source-mssql"
 path = "src/main.rs"
 
 [dependencies]
+arrow.workspace = true
 async-trait.workspace = true
 datafusion.workspace = true
 clap.workspace = true
+futures.workspace = true
 tokio.workspace = true
 skippr-runtime-sdk.workspace = true
 

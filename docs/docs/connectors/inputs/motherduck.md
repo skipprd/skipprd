@@ -103,20 +103,20 @@ Set either `tables` or `query`. If you set both, Skipprd runs `query` and ignore
 | `database` | string | none | Database to run queries in. Also used in destination table names. |
 | `tables` | list of strings | none | Tables to read. Each entry is used as written in `SELECT * FROM <entry>`. |
 | `query` | string | none | One SQL `SELECT` to run instead of `tables`. |
-| `batch_size_rows` | integer | `10000` | Rows per batch handed to Skipprd. |
-| `format` | string | `json` | Leave unset. Rows are always sent as JSON. |
+| `batch_size_rows` | integer | `10000` | Rows per snapshot chunk. YAML may lower this; it cannot raise the ceiling. |
+| `format` | string | `arrow_ipc` | Leave unset, or set `arrow_ipc`. Any other value is rejected. MotherDuck's SQL HTTP API returns JSON objects; Skipprd maps those values onto Arrow types and stores snapshot batches as Arrow IPC. |
 | `batch_size_bytes` | integer | none | Not used by this source. |
 | `batch_size_seconds` | integer | none | Not used by this source. |
 
 ## What gets synced
 
-**Tables.** Each entry in `tables`, or the single result of `query`. Skipprd reads the whole result of each query before writing it.
+**Tables.** Each entry in `tables`, or the single result of `query`. Skipprd streams the HTTP response into Arrow batches of 10,000 rows. A large table does not sit in memory as one result.
 
 **Table names.** Each table lands in a destination table named `motherduck_<database>_<table>`: `users` in `analytics` becomes `motherduck_analytics_users`. Without `database`, the middle part is `motherduck`. A `query` lands in `motherduck_<database>_query`. Skipprd lowercases names and replaces characters other than letters, digits, and `_` with `_`.
 
-**Types.** Skipprd infers column types from the returned JSON values when you run `skipprd discover`. See [Schema discovery and evolution](/concepts/schema).
+**Types.** MotherDuck's SQL HTTP API returns JSON objects. Skipprd maps JSON numbers onto Arrow integers or floats, booleans onto booleans, and strings onto text. The first batch of a query freezes each column's Arrow type; later batches that disagree are rejected. Nested JSON arrays and objects are rejected. Run `skipprd discover` to infer column types; see [Schema discovery and evolution](/concepts/schema).
 
-**Incremental behaviour.** Skipprd records each table (or the query) as loaded once its rows are durably written. Later sync runs still send the query to MotherDuck, but its rows are not loaded again. To reload, run the source under a new pipeline name, which starts with fresh progress.
+**Incremental behaviour.** Skipprd records each snapshot chunk as loaded once its rows are durably written. Later runs skip those chunks. To reload, run the source under a new pipeline name, which starts with fresh progress.
 
 **Deletes.** Not captured.
 

@@ -13,6 +13,8 @@ datafusion.workspace = true
 clap.workspace = true
 tokio.workspace = true
 skippr-runtime-sdk.workspace = true
+arrow.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 aws-config = "1.5.1"
 aws-sdk-redshiftdata = { version = "1" }

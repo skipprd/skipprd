@@ -38,11 +38,13 @@ use serde::{Deserialize, Serialize};
 // payload cannot steal the next length prefix (EU Staging COPY desync).
 // Bump every plugin crate patch when this constant changes so catalog paths
 // stay immutable.
-pub const RUNTIME_PROTOCOL_VERSION: u32 = 29;
+pub const RUNTIME_PROTOCOL_VERSION: u32 = 30;
 pub const COMMIT_RECEIPT_VERSION: u32 = 1;
 pub const CATALOG_INTENT_VERSION: u32 = 2;
 pub const GLUE_PARTITION_CATALOG_INTENT_VERSION: u32 = 1;
 pub const MAX_RUNTIME_SINK_CHUNK_BYTES: usize = 128 * 1024 * 1024;
+/// Transport split for one Arrow IPC FullStream. Not an env knob.
+pub const RUNTIME_SINK_PAYLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const SKIPPR_RUNTIME_CONTROL_ADDR_ENV: &str = "SKIPPR_RUNTIME_CONTROL_ADDR";
 pub const SKIPPR_RUNTIME_DATA_ADDR_ENV: &str = "SKIPPR_RUNTIME_DATA_ADDR";
 pub const SKIPPR_RUNTIME_OFFSET_ADDR_ENV: &str = "SKIPPR_RUNTIME_OFFSET_ADDR";
@@ -250,12 +252,10 @@ impl RuntimePluginConfigEnvelope {
     }
 
     pub fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T, String> {
-        serde_json::from_str(&self.raw_config_json).map_err(|err| {
-            format!(
-                "Failed to decode runtime config for '{}': {}",
-                self.plugin_name, err
-            )
-        })
+        crate::helpers::plugin_config::decode_plugin_config_json(
+            &self.plugin_name,
+            &self.raw_config_json,
+        )
     }
 }
 
@@ -722,6 +722,9 @@ pub struct SinkRunRequest {
     /// Always present on the bincode wire; `None` when the host sent no fence.
     #[serde(default)]
     pub live_wal_segments: Option<crate::plugins::LiveWalSegments>,
+    /// Always present on the bincode wire. Host derives this fail-closed from
+    /// WAL mutations and source ingest phase; sinks must not default it.
+    pub sync_phase: crate::plugins::cdc::SyncPhase,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -912,6 +915,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sink_payload_chunk_is_4_mib_not_an_env_knob() {
+        assert_eq!(RUNTIME_SINK_PAYLOAD_CHUNK_BYTES, 4 * 1024 * 1024);
+        assert!(RUNTIME_SINK_PAYLOAD_CHUNK_BYTES < MAX_RUNTIME_SINK_CHUNK_BYTES);
+        assert!(!include_str!("host.rs").contains("RUNTIME_SINK_PAYLOAD_CHUNK_BYTES\","));
+    }
+
+    #[test]
     fn deadletter_format_pipeline_is_ingest_even_for_copy() {
         assert_eq!(
             RuntimeBinding::Primary.format_pipeline(crate::pipeline_type::PipelineType::Copy),
@@ -939,6 +949,14 @@ mod tests {
             parsed.get("warehouse").and_then(serde_json::Value::as_str),
             Some("file:///tmp/w")
         );
+        let decoded: serde_json::Value = envelope.decode().unwrap();
+        assert_eq!(decoded, parsed);
+        let prod = include_str!("protocol.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(prod.contains("decode_plugin_config_json"));
+        assert!(!prod.contains("serde_json::from_str(&self.raw_config_json)"));
     }
 
     #[test]
@@ -1032,6 +1050,7 @@ mod tests {
             source_contract: None,
             payload_mode: RuntimeSinkPayloadMode::RawBytes,
             live_wal_segments: None,
+            sync_phase: crate::plugins::cdc::SyncPhase::LiveCdc,
         };
         PrepareSink {
             request_id,
@@ -1161,6 +1180,7 @@ mod tests {
             source_contract: None,
             payload_mode: RuntimeSinkPayloadMode::FullStream,
             live_wal_segments: None,
+            sync_phase: crate::plugins::cdc::SyncPhase::LiveCdc,
         })
         .unwrap();
         let decoded: SinkRunRequest = bincode::deserialize(&bytes).unwrap();
@@ -1284,6 +1304,7 @@ mod tests {
             source_contract: Some(contract.clone()),
             payload_mode: RuntimeSinkPayloadMode::FullStream,
             live_wal_segments: None,
+            sync_phase: crate::plugins::cdc::SyncPhase::LiveCdc,
         })
         .unwrap();
         let decoded: SinkRunRequest = bincode::deserialize(&bytes).unwrap();
@@ -1460,8 +1481,8 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_hard_cut_to_v29() {
-        assert_eq!(RUNTIME_PROTOCOL_VERSION, 29);
+    fn protocol_version_is_hard_cut_to_v30() {
+        assert_eq!(RUNTIME_PROTOCOL_VERSION, 30);
     }
 
     #[test]
@@ -1481,6 +1502,7 @@ mod tests {
             source_contract: None,
             payload_mode: RuntimeSinkPayloadMode::RawBytes,
             live_wal_segments: None,
+            sync_phase: crate::plugins::cdc::SyncPhase::LiveCdc,
         };
         let prepare = PrepareSink {
             request_id: 54,
@@ -1531,6 +1553,7 @@ mod tests {
             source_contract: None,
             payload_mode: RuntimeSinkPayloadMode::RawBytes,
             live_wal_segments: None,
+            sync_phase: crate::plugins::cdc::SyncPhase::LiveCdc,
         };
         let prepare = PrepareSink {
             request_id: 54,
@@ -1676,7 +1699,7 @@ mod tests {
         let handshake = RuntimeSinkCapabilityDescriptor::from(&sink_capabilities::ATHENA_ICEBERG);
         let manifest = RuntimeSinkCapabilityDescriptor {
             name: "AthenaIceberg".into(),
-            max_sessions_per_child: 1,
+            max_sessions_per_child: 8,
             guarantee_tier: SinkGuaranteeTier::ExactOnceCdcEligible,
             can_manage_skippr_columns: true,
             can_maintain_tombstone_tables: true,

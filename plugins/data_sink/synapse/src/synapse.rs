@@ -408,13 +408,7 @@ impl DataSinkSynapsePlugin {
         };
         use skippr_runtime_sdk::metrics::counters;
 
-        let contract = match ctx.contract.as_ref() {
-            Some(c) if !c.business_key_columns.is_empty() => c,
-            _ => {
-                info!(target: "synapse", "CDC context without contract or business keys; falling back to append");
-                return self.sync_append(stream, &filename).await;
-            }
-        };
+        let contract = ctx.require_contract()?;
 
         let namespace = BufferChunker::decode_file_namespace(&filename);
         let table_name = self.dest_table(&namespace);

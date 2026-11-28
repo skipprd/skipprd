@@ -130,7 +130,10 @@ mod tests {
             .expect("build metadata");
         Metadata::repair_field_identity("trucks", &mut metadata);
         let time = metadata.fields.get("time").expect("time");
-        assert_ne!(time.field_id, 0, "dest time must not collide with root id 0");
+        assert_ne!(
+            time.field_id, 0,
+            "dest time must not collide with root id 0"
+        );
         Metadata::validate_field_identity("trucks", &metadata).unwrap();
     }
 

@@ -216,6 +216,14 @@ pub fn resolve_output_format(
         None => default_format.ok_or_else(|| {
             format!("data sink '{plugin_name}' declares formats but has no default_format")
         })?,
+        Some(raw)
+            if crate::connect::DataSink::parse(plugin_name)
+                == Some(crate::connect::DataSink::Kafka) =>
+        {
+            // Broker codec is KafkaSinkFormat (plugin). Host WAL bodies stay Jsonl.
+            let _ = crate::serdes::kafka_format::KafkaSinkFormat::from_str(raw)?;
+            OutputFormat::Jsonl
+        }
         Some(raw) => parse_output_format(raw)?,
     };
     if !resolved.legal_for(pipeline) {
@@ -376,6 +384,46 @@ mod tests {
             ingest_resolve("Postgres", &[OutputFormat::Native], None, None).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn kafka_payload_codec_uses_jsonl_host() {
+        assert_eq!(
+            ingest_resolve(
+                "Kafka",
+                &[OutputFormat::Jsonl],
+                Some(OutputFormat::Jsonl),
+                Some("avro"),
+            )
+            .unwrap(),
+            Some(OutputFormat::Jsonl)
+        );
+        assert_eq!(
+            ingest_resolve(
+                "Kafka",
+                &[OutputFormat::Jsonl],
+                Some(OutputFormat::Jsonl),
+                Some("debezium_avro"),
+            )
+            .unwrap(),
+            Some(OutputFormat::Jsonl)
+        );
+        let err = ingest_resolve(
+            "Kafka",
+            &[OutputFormat::Jsonl],
+            Some(OutputFormat::Jsonl),
+            Some("jsonl"),
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown Kafka sink format"), "{err}");
+        let err = ingest_resolve(
+            "File",
+            &[OutputFormat::Jsonl, OutputFormat::Parquet],
+            Some(OutputFormat::Parquet),
+            Some("avro"),
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown output format"));
     }
 
     #[test]

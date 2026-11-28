@@ -8,9 +8,13 @@ use serde_derive::Deserialize;
 use tracing::info;
 
 use crate::helpers::plugin_config::PluginConfigEntry;
+use skippr_runtime_sdk::helpers::configuration::runtime_child_config;
+use skippr_runtime_sdk::helpers::snapshot_chunk::{
+    snapshot_batch_rows, snapshot_row_windows, SnapshotChunkId,
+};
 use skippr_runtime_sdk::plugins::DataSource;
-use skippr_runtime_sdk::progress::OffsetKey;
-use skippr_runtime_sdk::source_compat::{submit_payload_batches, IngestBatch, SourceSyncContext};
+use skippr_runtime_sdk::snapshot::submit_snapshot_ipc;
+use skippr_runtime_sdk::source_compat::SourceSyncContext;
 
 #[derive(Debug, Deserialize, SkipprConfig, Clone)]
 pub struct DataSourceDeltaLakePluginConfig {
@@ -41,28 +45,38 @@ impl DataSourceDeltaLakePlugin {
     pub fn with_runtime_config(config: DataSourceDeltaLakePluginConfig) -> Self {
         Self { config }
     }
+}
 
-    fn batch_to_json_rows(
-        batch: &deltalake::arrow::record_batch::RecordBatch,
-    ) -> Result<Vec<String>, std::io::Error> {
-        let mut buf = Vec::new();
-        {
-            let mut writer = deltalake::arrow::json::LineDelimitedWriter::new(&mut buf);
-            writer
-                .write(batch)
-                .map_err(|e| std::io::Error::other(format!("Arrow JSON write: {}", e)))?;
-            writer
-                .finish()
-                .map_err(|e| std::io::Error::other(format!("Arrow JSON finish: {}", e)))?;
-        }
-        let text =
-            String::from_utf8(buf).map_err(|e| std::io::Error::other(format!("UTF-8: {}", e)))?;
-        Ok(text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|l| l.to_string())
-            .collect())
+fn slice_delta_batch(
+    batch: &deltalake::arrow::record_batch::RecordBatch,
+    max_rows: usize,
+) -> Vec<deltalake::arrow::record_batch::RecordBatch> {
+    snapshot_row_windows(batch.num_rows(), max_rows)
+        .map(|(offset, len)| batch.slice(offset, len))
+        .collect()
+}
+
+/// Delta Lake depends on Arrow 58; skipprd is Arrow 59, so this crate cannot
+/// pass `deltalake::arrow::RecordBatch` into `encode_arrow_ipc`. StreamWriter
+/// here produces Arrow IPC bytes; the host decodes them via `submit_snapshot_ipc`.
+fn encode_delta_arrow_ipc(
+    batch: &deltalake::arrow::record_batch::RecordBatch,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut bytes = Vec::new();
+    {
+        let mut writer = deltalake::arrow::ipc::writer::StreamWriter::try_new(
+            &mut bytes,
+            batch.schema().as_ref(),
+        )
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+        writer
+            .write(batch)
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        writer
+            .finish()
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
     }
+    Ok(bytes)
 }
 
 #[async_trait]
@@ -115,40 +129,30 @@ impl DataSource for DataSourceDeltaLakePlugin {
             .map_err(|e| std::io::Error::other(format!("Delta execute: {}", e)))?;
 
         let namespace = format!("delta_lake.{}", self.config.table_uri);
-        let offset_key = OffsetKey {
-            namespace: namespace.clone(),
-            partition: "default".to_string(),
-        };
-
-        let batch_size = self.config.batch_size_rows.unwrap_or(10_000);
-        let mut current_batch: Vec<IngestBatch> = Vec::new();
+        let ingest_config = runtime_child_config();
+        let mut chunk = SnapshotChunkId::first_in_range(0);
+        let source_uri = format!("delta://{}", self.config.table_uri);
+        let batch_rows = snapshot_batch_rows(self.config.batch_size_rows);
 
         while let Some(batch_result) = stream.next().await {
             let batch =
                 batch_result.map_err(|e| std::io::Error::other(format!("Delta stream: {}", e)))?;
-
-            let json_rows = Self::batch_to_json_rows(&batch)?;
-
-            for json_str in json_rows {
-                let bytes = json_str.len();
-                current_batch.push(IngestBatch {
-                    offset_key: offset_key.clone(),
-                    data: json_str.into(),
-                    bytes,
-                    offset_pos: None,
-                    source_uri: format!("delta://{}", self.config.table_uri),
-                    namespace: Some(namespace.clone()),
-                    cdc_rows: None,
-                });
-
-                if current_batch.len() >= batch_size {
-                    submit_payload_batches(sync_ctx.as_ref(), std::mem::take(&mut current_batch))?;
-                }
+            if batch.num_rows() == 0 {
+                continue;
             }
-        }
-
-        if !current_batch.is_empty() {
-            submit_payload_batches(sync_ctx.as_ref(), current_batch)?;
+            for slice in slice_delta_batch(&batch, batch_rows) {
+                let data = encode_delta_arrow_ipc(&slice)?;
+                submit_snapshot_ipc(
+                    sync_ctx.as_ref(),
+                    &ingest_config,
+                    namespace.clone(),
+                    chunk,
+                    source_uri.clone(),
+                    data,
+                    None,
+                )?;
+                chunk = chunk.next_seq();
+            }
         }
 
         info!("Delta Lake: sync complete for {}", self.config.table_uri);
@@ -157,5 +161,28 @@ impl DataSource for DataSourceDeltaLakePlugin {
 
     fn execution_contract(&self) -> skippr_runtime_sdk::plugins::SourceExecutionContract {
         skippr_runtime_sdk::plugins::SourceExecutionContract::finite()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slice_delta_batch;
+    use deltalake::arrow::array::Int32Array;
+    use deltalake::arrow::datatypes::{DataType, Field, Schema};
+    use deltalake::arrow::record_batch::RecordBatch;
+    use std::sync::Arc;
+
+    #[test]
+    fn delta_slices_honor_batch_row_ceiling() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from((0..5).map(Some).collect::<Vec<_>>())) as _],
+        )
+        .unwrap();
+        let slices = slice_delta_batch(&batch, 2);
+        assert_eq!(slices.len(), 3);
+        assert_eq!(slices[0].num_rows(), 2);
+        assert_eq!(slices[2].num_rows(), 1);
     }
 }

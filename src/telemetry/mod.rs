@@ -499,12 +499,8 @@ impl TelemetryDraft {
             .ok()
             .and_then(|entry| {
                 let pipeline_type = config.pipeline_type().ok()?;
-                entry
-                    .resolved_output_format(pipeline_type, source_format)
-                    .ok()
-                    .flatten()
+                Some(entry.format(pipeline_type))
             })
-            .map(|format| format.as_str().to_string())
             .unwrap_or_default();
         Self {
             command,

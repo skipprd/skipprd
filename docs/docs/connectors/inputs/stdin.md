@@ -19,7 +19,7 @@ Reads JSON or another `format` from stdin. Use it to pipe a command into Skipprd
 from skippr import Config, DataSourceStdin, Pipeline
 
 cfg = Config.discover()
-src = cfg.data_source("pipe", DataSourceStdin(mode="line", format="json"))
+src = cfg.data_source("pipe", DataSourceStdin(mode="batch", format="json"))
 cfg.pipeline("pipe", Pipeline(data_source=src))
 cfg.save()
 ```
@@ -28,7 +28,7 @@ cfg.save()
 skipprd connect data-source stdin \
   --pipeline pipe \
   --name pipe \
-  --mode line \
+  --mode batch \
   --format json
 ```
 
@@ -36,7 +36,7 @@ skipprd connect data-source stdin \
 data_sources:
   pipe:
     Stdin:
-      mode: line
+      mode: batch
       format: json
 ```
 
@@ -50,8 +50,8 @@ cat events.jsonl | skipprd sync --pipeline pipe --once
 
 | Key | Type | Required/Default | Description |
 |---|---|---|---|
-| `mode` | string | Not set | How stdin is framed (for example `line`) |
-| `format` | string | Not set | Payload format (`json`, …) |
+| `mode` | string | `batch` | `batch` finishes when stdin closes. `stream` keeps reading until Skipprd stops. JSON is still one object per line. |
+| `format` | string | Not set | Payload format: `json`, `csv`, `xml`, or `avro` |
 | `batch_size_bytes` | integer | Not set | Max bytes per batch |
 | `batch_size_seconds` | integer | Not set | Max seconds per batch |
 
@@ -64,7 +64,7 @@ Each framed payload becomes a record. There is no resume position beyond what th
 | Symptom | Fix |
 |---|---|
 | No rows | Confirm the producer writes to stdout and the pipe is attached |
-| Parse errors | Match `format` to the payload; JSON must be one object per line in `line` mode |
+| Parse errors | Match `format` to the payload; JSON must be one object per line |
 
 ## Next steps
 

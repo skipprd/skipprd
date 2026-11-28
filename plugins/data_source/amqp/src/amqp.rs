@@ -13,6 +13,7 @@ use crate::helpers::plugin_config::PluginConfigEntry;
 use crate::RUNNING;
 use skippr_runtime_sdk::plugins::{DataSource, SourceExecutionContract, SourceOnceContract};
 use skippr_runtime_sdk::progress::OffsetKey;
+use skippr_runtime_sdk::serdes::stream_mode::StreamConsumerMode;
 use skippr_runtime_sdk::source_compat::{
     submit_payload_batches_durable, IngestBatch, SourceSyncContext,
 };
@@ -26,7 +27,8 @@ pub struct DataSourceAmqpPluginConfig {
     pub routing_key: Option<String>,
     pub consumer_tag: Option<String>,
     pub prefetch_count: Option<u16>,
-    pub mode: Option<String>,
+    #[serde(default)]
+    pub mode: StreamConsumerMode,
     pub idle_timeout_seconds: Option<u64>,
     pub format: Option<String>,
     pub batch_size_bytes: Option<i64>,
@@ -115,7 +117,7 @@ impl DataSource for DataSourceAmqpPlugin {
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         let namespace = format!("amqp.{}", self.config.queue);
-        let is_batch = self.config.mode.as_deref() == Some("batch");
+        let is_batch = self.config.mode.is_batch();
         let idle_timeout_dur = Duration::from_secs(self.config.idle_timeout_seconds.unwrap_or(5));
         let mut last_msg = Instant::now();
         let mut counter: u64 = 0;
@@ -123,7 +125,7 @@ impl DataSource for DataSourceAmqpPlugin {
         info!(
             "AMQP: consuming from queue '{}' (mode: {})",
             self.config.queue,
-            if is_batch { "batch" } else { "stream" }
+            self.config.mode.as_str()
         );
 
         while RUNNING.read().load(Ordering::SeqCst) {
@@ -174,7 +176,7 @@ impl DataSource for DataSourceAmqpPlugin {
     }
 
     fn execution_contract(&self) -> SourceExecutionContract {
-        if self.config.mode.as_deref() == Some("batch") {
+        if self.config.mode.is_batch() {
             SourceExecutionContract::stream(SourceOnceContract::PluginIdleBounded)
         } else {
             SourceExecutionContract::stream(SourceOnceContract::HostIdleBounded)

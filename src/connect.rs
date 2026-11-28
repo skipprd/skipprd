@@ -660,6 +660,7 @@ impl DataSink {
             | Self::Databricks
             | Self::File
             | Self::Gcs
+            | Self::Kafka
             | Self::S3
             | Self::Sftp
             | Self::Stdout
@@ -727,6 +728,7 @@ mod tests {
             DataSink::Databricks,
             DataSink::File,
             DataSink::Gcs,
+            DataSink::Kafka,
             DataSink::S3,
             DataSink::Sftp,
             DataSink::Stdout,
@@ -853,6 +855,13 @@ mod tests {
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/plugins/data_sink/athena/src/athena.rs"
+            )),
+        );
+        stream_schema(
+            DataSink::Kafka,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/kafka/src/kafka.rs"
             )),
         );
     }

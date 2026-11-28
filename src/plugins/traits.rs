@@ -20,7 +20,7 @@ pub use crate::buffer::compaction_transaction::SinkWriteSemantics;
 use crate::buffer::compaction_transaction::{SinkGroupingSupport, SinkRetrySemantics};
 use crate::discover::schema_alter::CommittedAlter;
 use crate::discover::OutputMetadata;
-use crate::plugins::cdc::{SinkCapability, SourceCapability, SyncContext};
+use crate::plugins::cdc::{SinkCapability, SourceCapability, SyncContext, SyncPhase};
 use crate::plugins::source_contract::SourceNamespaceContract;
 use crate::plugins::source_sync::SourceSyncContext;
 use crate::runtime_plugins::protocol::{
@@ -145,6 +145,7 @@ pub struct SinkWriteContext<'a> {
     pub schema_fingerprint: String,
     pub cdc_ctx: Option<&'a SyncContext>,
     pub source_contract: Option<&'a SourceNamespaceContract>,
+    pub sync_phase: SyncPhase,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,6 +250,7 @@ pub struct GroupedSinkWriteContext<'a> {
     pub schema_fingerprint: String,
     pub cdc_ctx: Option<&'a SyncContext>,
     pub source_contract: Option<&'a SourceNamespaceContract>,
+    pub sync_phase: SyncPhase,
     /// `None` when the host could not read its durable state; sinks then keep
     /// all history.
     pub live_wal_segments: Option<LiveWalSegments>,
@@ -274,6 +276,7 @@ impl<'a> TryFrom<SinkWriteContext<'a>> for GroupedSinkWriteContext<'a> {
             schema_fingerprint: ctx.schema_fingerprint,
             cdc_ctx: ctx.cdc_ctx,
             source_contract: ctx.source_contract,
+            sync_phase: ctx.sync_phase,
             live_wal_segments: None,
         })
     }
@@ -283,6 +286,10 @@ impl<'a> GroupedSinkWriteContext<'a> {
     pub fn with_live_wal_segments(mut self, live: Option<LiveWalSegments>) -> Self {
         self.live_wal_segments = live;
         self
+    }
+
+    pub fn validate_grouped<W: SinkWriteSupport>(&self) -> Result<(), SinkWriteRejection> {
+        self.to_sink_write_context().validate_grouped::<W>()
     }
 
     pub fn to_sink_write_context(&self) -> SinkWriteContext<'a> {
@@ -295,6 +302,7 @@ impl<'a> GroupedSinkWriteContext<'a> {
             schema_fingerprint: self.schema_fingerprint.clone(),
             cdc_ctx: self.cdc_ctx,
             source_contract: self.source_contract,
+            sync_phase: self.sync_phase,
         }
     }
 
@@ -344,6 +352,7 @@ impl<'a> GroupedSinkWriteContext<'a> {
             schema_fingerprint: self.schema_fingerprint.clone(),
             cdc_ctx,
             source_contract: self.source_contract,
+            sync_phase: self.sync_phase,
         }
     }
 
@@ -1063,6 +1072,7 @@ mod tests {
             schema_fingerprint: "schema".to_string(),
             cdc_ctx: None,
             source_contract: None,
+            sync_phase: SyncPhase::LiveCdc,
         };
 
         assert!(ctx
@@ -1085,6 +1095,7 @@ mod tests {
             schema_fingerprint: "schema".to_string(),
             cdc_ctx: None,
             source_contract: None,
+            sync_phase: SyncPhase::LiveCdc,
         };
         let grouped = GroupedSinkWriteContext::try_from(sink_ctx).unwrap();
 
@@ -1339,6 +1350,7 @@ mod tests {
             schema_fingerprint: "schema".to_string(),
             cdc_ctx: Some(&cdc_ctx),
             source_contract: None,
+            sync_phase: SyncPhase::LiveCdc,
         };
         let grouped = GroupedSinkWriteContext::try_from(sink_ctx).unwrap();
 

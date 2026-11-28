@@ -421,6 +421,10 @@ impl DataSink for OutputRouter {
             schema_fingerprint: String::new(),
             cdc_ctx,
             source_contract: source_contract.as_ref(),
+            sync_phase: crate::plugins::cdc::derive_sync_phase_from_ctx(
+                cdc_ctx,
+                crate::plugins::cdc::SourceIngestPhase::LiveStream,
+            ),
         };
         self.sync_with_context(stream, ctx).await
     }
@@ -1051,8 +1055,15 @@ pub async fn run_sync(config: &Config, output_mode: &str, source_once: bool) -> 
     };
 
     let pipeline_key = crate::pipeline_backend::pipeline_key(config).map_err(io::Error::other)?;
+    crate::plugins::cdc::install_pipeline_ingest_phase(
+        pipeline_key.clone(),
+        crate::plugins::cdc::SourceIngestPhase::SnapshotOrFiniteBatch,
+    )
+    .map_err(|err| io::Error::other(err.to_string()))?;
     if wal_only(config) {
         crate::plugins::cdc::remove_pipeline_cdc_contracts(&pipeline_key)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        crate::plugins::cdc::remove_pipeline_ingest_phase(&pipeline_key)
             .map_err(|err| io::Error::other(err.to_string()))?;
     } else {
         use crate::plugins::cdc::{derive_and_validate, CompatibilityResult};
@@ -2224,6 +2235,7 @@ mod output_router_capability_tests {
             schema_fingerprint: crate::pipeline_type::COPY_WAL_FINGERPRINT.to_string(),
             cdc_ctx: None,
             source_contract: None,
+            sync_phase: crate::plugins::cdc::SyncPhase::LiveCdc,
         };
         let outcome = router
             .sync_bytes(b"{\"id\":1}\n".to_vec(), 1, ctx)

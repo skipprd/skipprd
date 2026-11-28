@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, RecordBatch, StructArray};
+use arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, StructArray};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use arrow::error::ArrowError;
@@ -962,12 +962,20 @@ fn map_children(
             child_columns,
         );
         let (child_fields, child_columns) = descend(children, rest, edit)?;
-        let child_fields: Fields = child_fields.into();
-        let rebuilt = if child_fields.is_empty() {
-            StructArray::new_empty_fields(len, nulls)
+        let (child_fields, child_columns) = if child_fields.is_empty() {
+            (
+                vec![Field::new(
+                    crate::converters::skippr_arrow::EMPTY_STRUCT_MARKER_FIELD,
+                    DataType::Boolean,
+                    true,
+                )],
+                vec![Arc::new(BooleanArray::from(vec![None; len])) as ArrayRef],
+            )
         } else {
-            StructArray::try_new(child_fields.clone(), child_columns, nulls)?
+            (child_fields, child_columns)
         };
+        let child_fields: Fields = child_fields.into();
+        let rebuilt = StructArray::try_new(child_fields.clone(), child_columns, nulls)?;
         fields[*idx] = fields[*idx]
             .clone()
             .with_data_type(DataType::Struct(child_fields));
@@ -1544,7 +1552,12 @@ mod tests {
         let DataType::Struct(children) = out.schema().field(0).data_type().clone() else {
             panic!("expected struct");
         };
-        assert!(children.is_empty());
+        assert_eq!(children.len(), 1);
+        assert_eq!(
+            children[0].name(),
+            crate::converters::skippr_arrow::EMPTY_STRUCT_MARKER_FIELD
+        );
+        assert_eq!(children[0].data_type(), &DataType::Boolean);
     }
 
     #[test]

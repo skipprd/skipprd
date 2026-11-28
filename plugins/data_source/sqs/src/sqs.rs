@@ -13,6 +13,7 @@ use crate::helpers::plugin_config::PluginConfigEntry;
 use crate::RUNNING;
 use skippr_runtime_sdk::plugins::{DataSource, SourceExecutionContract, SourceOnceContract};
 use skippr_runtime_sdk::progress::OffsetKey;
+use skippr_runtime_sdk::serdes::stream_mode::StreamConsumerMode;
 use skippr_runtime_sdk::source_compat::{
     submit_payload_batches_durable, IngestBatch, SourceSyncContext,
 };
@@ -22,7 +23,8 @@ pub struct DataSourceSqsPluginConfig {
     pub queue_url: String,
     pub region: Option<String>,
     pub endpoint_url: Option<String>,
-    pub mode: Option<String>,
+    #[serde(default = "StreamConsumerMode::default_batch")]
+    pub mode: StreamConsumerMode,
     pub format: Option<String>,
     pub batch_size_bytes: Option<i64>,
     pub batch_size_seconds: Option<i64>,
@@ -89,7 +91,7 @@ impl DataSourceSqsPlugin {
             return Ok(());
         }
 
-        let stream_mode = self.config.mode.as_deref().unwrap_or("batch") == "stream";
+        let stream_mode = self.config.mode.is_stream();
         let batch_limit = self.config.batch_size_bytes.unwrap_or(1_024_000).max(1) as usize;
         let qname = queue_name_from_url(&queue_url);
         let ns_display = format!("sqs.{qname}");
@@ -241,7 +243,7 @@ impl DataSource for DataSourceSqsPlugin {
     }
 
     fn execution_contract(&self) -> SourceExecutionContract {
-        if self.config.mode.as_deref().unwrap_or("batch") == "stream" {
+        if self.config.mode.is_stream() {
             SourceExecutionContract::stream(SourceOnceContract::HostIdleBounded)
         } else {
             SourceExecutionContract::finite()

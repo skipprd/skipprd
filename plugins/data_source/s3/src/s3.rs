@@ -6,16 +6,22 @@ use aws_sdk_s3::Client;
 
 use flate2::read::GzDecoder;
 
-use std::io::{Cursor, Read};
+use tokio::io::AsyncWriteExt;
 
 use std::sync::Arc;
 
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use serde_derive::Deserialize;
 
+use skippr_runtime_sdk::helpers::snapshot_chunk::snapshot_batch_rows;
 use skippr_runtime_sdk::progress::{OffsetKey, OffsetTypes};
+use skippr_runtime_sdk::serdes::input_format::InputFormat;
+use skippr_runtime_sdk::snapshot::ParquetSnapshotEmitter;
 use skippr_runtime_sdk::source_compat::{
     ByteBoundedPrefetch, IngestBatch, SourcePayloadTask, SourceSyncContext,
 };
@@ -32,6 +38,35 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
+
+static S3_SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn emit_object_batches<F>(
+    ingest_config: &skippr_runtime_sdk::helpers::configuration::Config,
+    _format: InputFormat,
+    bucket: &str,
+    key: String,
+    data: Vec<u8>,
+    source_uri: String,
+    emit: &mut F,
+) -> Result<(), std::io::Error>
+where
+    F: FnMut(IngestBatch) -> Result<(), std::io::Error>,
+{
+    let bytes = data.len();
+    emit(IngestBatch::new(
+        ingest_config,
+        OffsetKey {
+            namespace: bucket.to_string(),
+            partition: key,
+        },
+        data,
+        bytes,
+        source_uri,
+        None,
+        None,
+    ))
+}
 
 fn take_size_chunk(
     current_batch: &mut Vec<IngestBatch>,
@@ -85,6 +120,14 @@ fn env_truthy(name: &str) -> bool {
 
 fn runtime_is_ci() -> bool {
     env_truthy("GITHUB_ACTIONS") || env_truthy("CI")
+}
+
+fn ingest_pending_max_bytes(is_ci: bool) -> usize {
+    if is_ci {
+        512 * 1024 * 1024
+    } else {
+        2 * 1024 * 1024 * 1024
+    }
 }
 
 fn runtime_log_wal_enabled() -> bool {
@@ -194,6 +237,8 @@ impl DataSourceS3Plugin {
         let s3_bucket_outer = s3_bucket_dl.clone();
         let s3_bucket_ns = s3_bucket.clone();
         let ingest_config = runtime_child_config();
+        let object_format = InputFormat::from_option(self.config.format.as_deref())
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
         let delimiter = "/".to_string();
         let inventory_prefix = self.config.s3_prefix.clone();
         let total_cpus = num_cpus::get();
@@ -211,18 +256,10 @@ impl DataSourceS3Plugin {
             s3_prefix = "".to_string();
         }
 
-        // Cap S3 download memory on CI by default; allow env override
         let is_ci = runtime_is_ci();
-        let default_mb = if is_ci { "2048" } else { "4096" };
-        let parsed_mb = env_string("S3_DOWNLOAD_MEMORY_MB")
-            .unwrap_or_else(|| default_mb.to_string())
-            .parse::<u32>()
-            .unwrap_or_else(|_| if is_ci { 2048 } else { 4096 });
-        // Clamp to a reasonable range to avoid runaway allocations
-        let mem_budget_mb: u32 = parsed_mb.clamp(256, if is_ci { 2048 } else { 16384 });
-        // Expected decompression expansion factor (used per-object, not for total capacity)
-        let inflate_ratio_env = env_string("S3_INFLATE_RATIO").unwrap_or_else(|| "4".to_string());
-        let inflate_ratio: u32 = inflate_ratio_env.parse::<u32>().unwrap_or(4).clamp(1, 32);
+        let mem_budget_mb: u32 = if is_ci { 2048 } else { 4096 };
+        const S3_INFLATE_RATIO: u32 = 4;
+        let inflate_ratio = S3_INFLATE_RATIO;
         let mem_sem = Arc::new(Semaphore::new(mem_budget_mb as usize));
 
         info!(
@@ -292,16 +329,11 @@ impl DataSourceS3Plugin {
 
         let keys_stream = stream::iter(listed_keys);
 
-        let dl_concurrency_env = env_string("S3_DOWNLOAD_CONCURRENCY").unwrap_or_default();
-        let env_dl = dl_concurrency_env.parse::<usize>().ok().filter(|v| *v > 0);
         let tuned_dl = skippr_runtime_sdk::metrics::counters::S3_DOWNLOAD_CONCURRENCY_TARGET
             .load(std::sync::atomic::Ordering::Relaxed);
-        let dl_concurrency = env_dl.unwrap_or_else(|| tuned_dl.clamp(8, 512));
+        let dl_concurrency = tuned_dl.clamp(8, 512);
         if runtime_log_wal_enabled() {
-            info!(
-                "tune: s3_download_concurrency={} (env_override={:?})",
-                dl_concurrency, env_dl
-            );
+            info!("tune: s3_download_concurrency={}", dl_concurrency);
         }
         let dl_sem = Arc::new(Semaphore::new(dl_concurrency));
 
@@ -352,19 +384,7 @@ impl DataSourceS3Plugin {
         // Background memory manager to dynamically adjust effective download memory permits and staging cap
         {
             let mem_sem_mgr = mem_sem.clone();
-            let pending_default_is_ci = runtime_is_ci();
-            let pending_default: usize = env_string("INGEST_PENDING_MAX_BYTES")
-                .unwrap_or_default()
-                .parse::<usize>()
-                .ok()
-                .filter(|v| *v > 0)
-                .unwrap_or_else(|| {
-                    if pending_default_is_ci {
-                        512 * 1024 * 1024
-                    } else {
-                        2 * 1024 * 1024 * 1024
-                    }
-                });
+            let pending_default = ingest_pending_max_bytes(runtime_is_ci());
             let pending_cap = Arc::new(AtomicUsize::new(pending_default));
             // Expose to outer scope
             let pending_cap_outer = pending_cap.clone();
@@ -448,58 +468,53 @@ impl DataSourceS3Plugin {
                         mem_permits.push(p0);
                     }
                     let p_dl = dl_ctrl.acquire_owned().await.ok();
-                    let out = match DataSourceS3Plugin::download_s3_object_bytes_with_backoff(
-                        &s3, &bucket, &key,
-                    )
-                    .await
-                    {
-                        Ok(data_vec) => {
-                            let is_gz = key.contains(".gz");
-                            let decoded = if is_gz {
-                                let res = tokio::task::spawn_blocking(move || {
-                                    let c = Cursor::new(data_vec);
-                                    let mut stream = GzDecoder::new(c);
-                                    let mut decompressed = Vec::new();
-                                    stream.read_to_end(&mut decompressed).map(|_| decompressed)
-                                })
-                                .await;
-                                match res {
-                                    Ok(Ok(s)) => {
-                                        // Top-up permits if actual size exceeded estimate
-                                        let actual_bytes = s.len() as u64;
-                                        if actual_bytes > est_uncompressed_bytes {
-                                            let extra = ((actual_bytes - est_uncompressed_bytes)
-                                                + 1_048_575)
-                                                / 1_048_576;
-                                            if extra > 0 {
-                                                if let Ok(p1) = mem
-                                                    .clone()
-                                                    .acquire_many_owned(extra as u32)
-                                                    .await
-                                                {
-                                                    // retain until function end
-                                                    mem_permits.push(p1);
+                    let out =
+                        match DataSourceS3Plugin::download_s3_object_to_spool(&s3, &bucket, &key)
+                            .await
+                        {
+                            Ok(spool) => {
+                                let is_gz = key.contains(".gz");
+                                let decoded = if is_gz {
+                                    let gz_key = key.clone();
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        gunzip_spool(&spool, &gz_key)
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok(path)) => {
+                                            let actual_bytes = std::fs::metadata(&path)
+                                                .map(|m| m.len())
+                                                .unwrap_or(0);
+                                            if actual_bytes > est_uncompressed_bytes {
+                                                let extra = ((actual_bytes
+                                                    - est_uncompressed_bytes)
+                                                    + 1_048_575)
+                                                    / 1_048_576;
+                                                if extra > 0 {
+                                                    if let Ok(p1) = mem
+                                                        .clone()
+                                                        .acquire_many_owned(extra as u32)
+                                                        .await
+                                                    {
+                                                        mem_permits.push(p1);
+                                                    }
                                                 }
                                             }
+                                            Ok(path)
                                         }
-                                        Ok(s)
-                                    }
-                                    Ok(Err(err)) => Err(std::io::Error::other(format!(
-                                        "failed to decompress gzip S3 object '{}': {}",
-                                        key, err
-                                    ))),
-                                    Err(err) => Err(std::io::Error::other(format!(
+                                        Ok(Err(err)) => Err(err),
+                                        Err(err) => Err(std::io::Error::other(format!(
                                         "failed to join gzip decode task for S3 object '{}': {}",
                                         key, err
                                     ))),
-                                }
-                            } else {
-                                Ok(data_vec)
-                            };
-                            decoded.map(|s| Some((key, s)))
-                        }
-                        Err(err) => Err(err),
-                    };
+                                    }
+                                } else {
+                                    Ok(spool)
+                                };
+                                decoded.map(|path| Some((key, path)))
+                            }
+                            Err(err) => Err(err),
+                        };
                     if let Some(perm_dl) = p_dl {
                         drop(perm_dl);
                     }
@@ -519,19 +534,7 @@ impl DataSourceS3Plugin {
         let mut pending_tasks: Vec<SourcePayloadTask> = Vec::with_capacity(total_cpus);
         let mut accepted_submissions = Vec::new();
         // Prefetch cap is the ready-pile bound. Dispatch when enough tasks exist to fan out.
-        let is_ci_pending = runtime_is_ci();
-        let pending_max_bytes_env = env_string("INGEST_PENDING_MAX_BYTES").unwrap_or_default();
-        let pending_default_max: usize = pending_max_bytes_env
-            .parse::<usize>()
-            .ok()
-            .filter(|v| *v > 0)
-            .unwrap_or_else(|| {
-                if is_ci_pending {
-                    512 * 1024 * 1024
-                } else {
-                    2 * 1024 * 1024 * 1024
-                }
-            });
+        let pending_default_max = ingest_pending_max_bytes(runtime_is_ci());
         let pending_cap_arc = self
             .pending_cap
             .clone()
@@ -542,9 +545,11 @@ impl DataSourceS3Plugin {
             futures::pin_mut!(download_stream);
             while let Some(result) = StreamExt::next(&mut download_stream).await {
                 match result {
-                    Ok(Some((key, data))) => {
-                        let n = data.len();
-                        prefetch_in.push((key, data), n).await;
+                    Ok(Some((key, path))) => {
+                        let n = std::fs::metadata(&path)
+                            .map(|m| m.len() as usize)
+                            .unwrap_or(0);
+                        prefetch_in.push((key, path), n).await;
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -559,57 +564,60 @@ impl DataSourceS3Plugin {
 
         let consume_result = async {
             let _close = prefetch.close_on_drop();
-            while let Some(((key, str_data), bytes)) = prefetch.pop().await {
-                current_bytes += bytes;
+            while let Some(((key, path), _bytes)) = prefetch.pop().await {
                 let source_uri = format!("s3://{}/{}", s3_bucket_outer, key);
-                current_batch.push(IngestBatch::new(
+                emit_object_from_path(
                     &ingest_config,
-                    OffsetKey {
-                        namespace: s3_bucket_ns.clone(),
-                        partition: key,
-                    },
-                    str_data,
-                    bytes,
+                    object_format,
+                    &s3_bucket_ns,
+                    key,
+                    &path,
                     source_uri,
-                    None,
-                    None,
-                ));
-                if let Some(batch) =
-                    take_size_chunk(&mut current_batch, &mut current_bytes, self.optimal_chunk_size)
-                {
-                    let batch_bytes = batch.iter().map(|item| item.bytes).sum::<usize>();
-                    if runtime_log_wal_enabled() {
-                        let first_key = batch
-                            .first()
-                            .map(|item| item.offset_key.partition.as_str())
-                            .unwrap_or("");
-                        let last_key = batch
-                            .last()
-                            .map(|item| item.offset_key.partition.as_str())
-                            .unwrap_or("");
-                        info!(
-                            "s3 source: queueing ingest task objects={} bytes={} first_key={} last_key={}",
-                            batch.len(),
-                            batch_bytes,
-                            first_key,
-                            last_key
-                        );
-                    }
-                    pending_tasks.push(SourcePayloadTask { batches: batch });
-                    if pending_tasks.len() >= total_cpus {
-                        if runtime_log_wal_enabled() {
-                            info!(
-                                "s3 source: dispatching {} pending source payload tasks",
-                                pending_tasks.len()
-                            );
+                    &mut |batch| {
+                        current_bytes += batch.bytes;
+                        current_batch.push(batch);
+                        if let Some(chunk) = take_size_chunk(
+                            &mut current_batch,
+                            &mut current_bytes,
+                            self.optimal_chunk_size,
+                        ) {
+                            let batch_bytes = chunk.iter().map(|item| item.bytes).sum::<usize>();
+                            if runtime_log_wal_enabled() {
+                                let first_key = chunk
+                                    .first()
+                                    .map(|item| item.offset_key.partition.as_str())
+                                    .unwrap_or("");
+                                let last_key = chunk
+                                    .last()
+                                    .map(|item| item.offset_key.partition.as_str())
+                                    .unwrap_or("");
+                                info!(
+                                    "s3 source: queueing ingest task objects={} bytes={} first_key={} last_key={}",
+                                    chunk.len(),
+                                    batch_bytes,
+                                    first_key,
+                                    last_key
+                                );
+                            }
+                            pending_tasks.push(SourcePayloadTask { batches: chunk });
+                            if pending_tasks.len() >= total_cpus {
+                                if runtime_log_wal_enabled() {
+                                    info!(
+                                        "s3 source: dispatching {} pending source payload tasks",
+                                        pending_tasks.len()
+                                    );
+                                }
+                                let submission = ctx.submit_payload_tasks_accepted(
+                                    std::mem::take(&mut pending_tasks),
+                                )?;
+                                self.active_threads = submission.metrics.active_cores;
+                                self.optimal_chunk_size = submission.metrics.optimal_chunk_size;
+                                accepted_submissions.push(submission);
+                            }
                         }
-                        let submission =
-                            ctx.submit_payload_tasks_accepted(std::mem::take(&mut pending_tasks))?;
-                        self.active_threads = submission.metrics.active_cores;
-                        self.optimal_chunk_size = submission.metrics.optimal_chunk_size;
-                        accepted_submissions.push(submission);
-                    }
-                }
+                        Ok(())
+                    },
+                )?;
             }
             Ok::<(), std::io::Error>(())
         }
@@ -662,15 +670,15 @@ impl DataSourceS3Plugin {
         Ok(())
     }
 
-    /// Download an S3 object with exponential backoff retry logic
-    async fn download_s3_object_bytes_with_backoff(
+    async fn download_s3_object_to_spool(
         s3_client: &Client,
         bucket: &String,
         key: &String,
-    ) -> Result<Vec<u8>, std::io::Error> {
+    ) -> Result<std::path::PathBuf, std::io::Error> {
         let max_retries = 5;
         let mut backoff_duration = Duration::from_millis(1000);
         let mut last_error = String::new();
+        let spool = s3_spool_path(key);
 
         for attempt in 1..=max_retries {
             let get_request = s3_client
@@ -681,11 +689,20 @@ impl DataSourceS3Plugin {
             match get_request.send().await {
                 Ok(result) => {
                     let mut data = result.body;
-                    let mut data_vec = Vec::new();
+                    let mut file = tokio::fs::File::create(&spool).await.map_err(|err| {
+                        std::io::Error::other(format!(
+                            "failed to create S3 spool for '{key}': {err}"
+                        ))
+                    })?;
                     let mut read_error = None;
                     while let Some(chunk) = data.next().await {
                         match chunk {
-                            Ok(bytes) => data_vec.extend_from_slice(&bytes),
+                            Ok(bytes) => {
+                                if let Err(err) = file.write_all(&bytes).await {
+                                    read_error = Some(err.to_string());
+                                    break;
+                                }
+                            }
                             Err(err) => {
                                 read_error = Some(err.to_string());
                                 break;
@@ -693,12 +710,18 @@ impl DataSourceS3Plugin {
                         }
                     }
                     if let Some(err) = read_error {
+                        let _ = tokio::fs::remove_file(&spool).await;
                         last_error = format!(
                             "failed to read S3 object '{}' from bucket '{}': {}",
                             key, bucket, err
                         );
                     } else {
-                        return Ok(data_vec);
+                        file.flush().await.map_err(|err| {
+                            std::io::Error::other(format!(
+                                "failed to flush S3 spool for '{key}': {err}"
+                            ))
+                        })?;
+                        return Ok(spool);
                     }
                 }
                 Err(err) => {
@@ -724,6 +747,74 @@ impl DataSourceS3Plugin {
 
         Err(std::io::Error::other(last_error))
     }
+}
+
+fn s3_spool_path(key: &str) -> std::path::PathBuf {
+    let seq = S3_SPOOL_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    std::env::temp_dir().join(format!(
+        "skippr-s3-{}-{:x}-{}",
+        std::process::id(),
+        hasher.finish(),
+        seq
+    ))
+}
+
+fn gunzip_spool(spool: &std::path::Path, key: &str) -> Result<std::path::PathBuf, std::io::Error> {
+    let out = spool.with_extension("ungz");
+    let input = std::fs::File::open(spool).map_err(|err| {
+        std::io::Error::other(format!("failed to open gzip S3 spool '{key}': {err}"))
+    })?;
+    let mut decoder = GzDecoder::new(input);
+    let mut dest = std::fs::File::create(&out).map_err(|err| {
+        std::io::Error::other(format!("failed to create gunzip S3 spool '{key}': {err}"))
+    })?;
+    std::io::copy(&mut decoder, &mut dest).map_err(|err| {
+        std::io::Error::other(format!(
+            "failed to decompress gzip S3 object '{key}': {err}"
+        ))
+    })?;
+    let _ = std::fs::remove_file(spool);
+    Ok(out)
+}
+
+fn emit_object_from_path<F>(
+    ingest_config: &skippr_runtime_sdk::helpers::configuration::Config,
+    format: InputFormat,
+    bucket: &str,
+    key: String,
+    path: &std::path::Path,
+    source_uri: String,
+    emit: &mut F,
+) -> Result<(), std::io::Error>
+where
+    F: FnMut(IngestBatch) -> Result<(), std::io::Error>,
+{
+    let result = if format == InputFormat::Parquet {
+        let file_key = OffsetKey {
+            namespace: bucket.to_string(),
+            partition: key,
+        };
+        let mut emitter = ParquetSnapshotEmitter::new(ingest_config, file_key, source_uri, None);
+        let visit = skippr_runtime_sdk::serdes::parquet::visit_parquet_path(
+            path,
+            snapshot_batch_rows(None),
+            |group, batch| {
+                emitter
+                    .push(group, batch, emit)
+                    .map_err(|err| parquet::errors::ParquetError::General(err.to_string()))
+            },
+        )
+        .map_err(|err| std::io::Error::other(err.to_string()))
+        .and_then(|_| emitter.finish(emit));
+        visit
+    } else {
+        let data = std::fs::read(path)?;
+        emit_object_batches(ingest_config, format, bucket, key, data, source_uri, emit)
+    };
+    let _ = std::fs::remove_file(path);
+    result
 }
 
 #[async_trait]
@@ -772,6 +863,80 @@ mod tests {
         assert!(chunk.iter().all(|batch| batch.cdc_rows.is_none()));
         assert!(current.is_empty());
         assert_eq!(current_bytes, 0);
+    }
+
+    #[test]
+    fn parquet_objects_emit_arrow_ipc_per_row_group() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::arrow_writer::ArrowWriter;
+        use std::sync::Arc;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let first =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1i64]))])
+                .unwrap();
+        let second =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![2i64]))])
+                .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        writer.write(&first).unwrap();
+        writer.flush().unwrap();
+        writer.write(&second).unwrap();
+        writer.close().unwrap();
+        let cfg = runtime_child_config();
+        let spool = s3_spool_path("people.parquet");
+        std::fs::write(&spool, &buf).unwrap();
+        let mut batches = Vec::new();
+        emit_object_from_path(
+            &cfg,
+            InputFormat::Parquet,
+            "bucket",
+            "people.parquet".into(),
+            &spool,
+            "s3://bucket/people.parquet".into(),
+            &mut |batch| {
+                batches.push(batch);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_ne!(batches[0].offset_key, batches[1].offset_key);
+        assert_eq!(
+            batches[1].offset_key,
+            IngestBatch::runtime_roundtrip_offset_key(&cfg, "bucket", "people.parquet")
+        );
+        assert!(batches.iter().all(|batch| !batch.data.starts_with(b"PAR1")));
+    }
+
+    #[test]
+    fn spool_paths_do_not_collide_on_slash_underscore() {
+        let a = s3_spool_path("a/b_c");
+        let b = s3_spool_path("a_b/c");
+        assert_ne!(a, b);
+        let prod = include_str!("s3.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(!prod.contains("fn emit_parquet_bytes"));
+        assert!(!prod.contains("env_string(\"S3_DOWNLOAD_MEMORY_MB\")"));
+        assert!(!prod.contains("env_string(\"S3_INFLATE_RATIO\")"));
+        assert!(!prod.contains("env_string(\"S3_DOWNLOAD_CONCURRENCY\")"));
+    }
+
+    #[test]
+    fn pending_max_bytes_has_one_parser() {
+        let prod = include_str!("s3.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(!prod.contains("INGEST_PENDING_MAX_BYTES"));
+        assert!(prod.contains("fn ingest_pending_max_bytes"));
+        assert_eq!(ingest_pending_max_bytes(true), 512 * 1024 * 1024);
+        assert_eq!(ingest_pending_max_bytes(false), 2 * 1024 * 1024 * 1024);
     }
 
     #[test]

@@ -114,7 +114,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 | `password` | secret | — | Broker password as a `${NAME}` reference. Used only when `username` is also set. |
 | `mode` | string | `stream` | `stream` stays subscribed until Skipprd stops. `batch` stops after `idle_timeout_seconds` with no new message. |
 | `idle_timeout_seconds` | integer | `5` | In `batch` mode, seconds without a message before the source finishes. |
-| `format` | string | `json` | How each message payload is parsed: `json`, `csv`, or `xml`. |
+| `format` | string | `json` | How each message payload is parsed: `json`, `csv`, `xml`, or `avro`. |
 | `batch_size_bytes` | integer | — | Not used by this connector. Each message is written individually; tune landing batches with the pipeline [buffer thresholds](/configuration/buffering). |
 | `batch_size_seconds` | integer | — | Not used by this connector. |
 
@@ -126,7 +126,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 
 ## What gets synced
 
-**Records.** Skipprd reads the message payload as UTF-8 text and ignores the topic name of each individual message, so records from a wildcard subscription don't say which topic they came from. Put identifying fields, such as a device ID, in the payload. With the default `format: json`, a JSON object becomes one record and a JSON array becomes one record per element.
+**Records.** Skipprd reads the message payload and ignores the topic name of each individual message, so records from a wildcard subscription don't say which topic they came from. Put identifying fields, such as a device ID, in the payload. With the default `format: json`, a JSON object becomes one record and a JSON array becomes one record per element. JSON, CSV, and XML must be UTF-8. With `format: avro`, the payload is an Avro Object Container File.
 
 **Namespace.** All records land in the namespace `mqtt.<topic>`, using the topic filter exactly as configured, for example `mqtt.sensors/+/temperature`.
 

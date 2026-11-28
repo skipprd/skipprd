@@ -117,21 +117,21 @@ Set either `tables` or `query`. If you set both, Skipprd runs `query` and ignore
 | `user` | string | ClickHouse's default user | User to authenticate as. |
 | `password` | `${ENV}` reference | none | Password for `user`. Must be an environment reference such as `${CLICKHOUSE_PASSWORD}`. |
 | `tables` | list of strings | none | Tables to read. Each entry is used as written in `SELECT * FROM <entry>`. |
-| `query` | string | none | One SQL `SELECT` to run instead of `tables`. Do not add a `FORMAT` clause; Skipprd adds `FORMAT JSONEachRow`. |
-| `batch_size_rows` | integer | `10000` | Rows per batch handed to Skipprd. |
-| `format` | string | `json` | Leave unset. Rows are always sent as JSON. |
+| `query` | string | none | One SQL `SELECT` to run instead of `tables`. Do not add a `FORMAT` clause; Skipprd adds `FORMAT ArrowStream`. |
+| `batch_size_rows` | integer | `10000` | Rows per snapshot chunk. YAML may lower this; it cannot raise the ceiling. |
+| `format` | string | `arrow_ipc` | Leave unset, or set `arrow_ipc`. Any other value is rejected. Rows are sent as Arrow IPC. |
 | `batch_size_bytes` | integer | none | Not used by this source. |
 | `batch_size_seconds` | integer | none | Not used by this source. |
 
 ## What gets synced
 
-**Tables.** Each entry in `tables`, or the single result of `query`. Skipprd reads the whole result of each query before writing it, so size the machine for your largest table.
+**Tables.** Each entry in `tables`, or the single result of `query`. Skipprd streams ClickHouse Arrow IPC in batches of 10,000 rows. A large table does not sit in memory as one result.
 
 **Table names.** Each table lands in a destination table named `clickhouse_<database>_<table>`: `events` in `analytics` becomes `clickhouse_analytics_events`. A `query` lands in `clickhouse_<database>_query`. Skipprd lowercases names and replaces characters other than letters, digits, and `_` with `_`.
 
-**Types.** ClickHouse renders each row as JSON (`JSONEachRow`), and Skipprd infers column types from those values when you run `skipprd discover`. See [Schema discovery and evolution](/concepts/schema).
+**Types.** Rows arrive as Arrow IPC from ClickHouse `FORMAT ArrowStream` (integers, floats, decimals, dates, timestamps, strings, and nested columns ClickHouse can encode as Arrow). Run `skipprd discover` to infer column types; see [Schema discovery and evolution](/concepts/schema).
 
-**Incremental behaviour.** Skipprd records each table (or the query) as loaded once its rows are durably written. Later sync runs still send the query to ClickHouse, but its rows are not loaded again. To reload, run the source under a new pipeline name, which starts with fresh progress.
+**Incremental behaviour.** Skipprd records each snapshot chunk as loaded once its rows are durably written. Later runs skip those chunks. To reload, run the source under a new pipeline name, which starts with fresh progress.
 
 **Deletes.** Not captured.
 

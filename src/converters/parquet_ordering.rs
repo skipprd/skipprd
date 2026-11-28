@@ -229,9 +229,10 @@ pub fn build_writer_properties_with_sorting_metadata(
     declare_global_sorting: bool,
 ) -> WriterProperties {
     let mut builder = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_encoding(parquet::basic::Encoding::PLAIN)
-        .set_compression(Compression::SNAPPY)
+        .set_dictionary_enabled(true)
+        .set_compression(Compression::ZSTD(
+            parquet::basic::ZstdLevel::try_new(1).expect("valid zstd level 1"),
+        ))
         .set_max_row_group_row_count(Some(row_group_size));
 
     if schema.field_with_name("trace_id").is_ok() {
@@ -311,6 +312,15 @@ mod tests {
         let schema = sample_schema();
         let effective = resolve_effective_order_from_fields(&schema, &[]);
         assert!(effective.is_empty());
+    }
+
+    #[test]
+    fn writer_properties_use_dictionary_and_zstd1() {
+        let schema = sample_schema();
+        let props = build_writer_properties_with_sorting_metadata(&schema, &[], 100_000, false);
+        let id = ColumnPath::from("id");
+        assert!(props.dictionary_enabled(&id));
+        assert!(matches!(props.compression(&id), Compression::ZSTD(_)));
     }
 
     #[test]

@@ -16,11 +16,15 @@ use crate::serdes::input_format::InputFormat;
 use crate::RUNNING;
 use skippr_runtime_sdk::plugins::{DataSource, SourceExecutionContract, SourceOnceContract};
 use skippr_runtime_sdk::progress::OffsetKey;
-use skippr_runtime_sdk::source_compat::{submit_payload_batches, IngestBatch, SourceSyncContext};
+use skippr_runtime_sdk::serdes::stream_mode::StreamConsumerMode;
+use skippr_runtime_sdk::source_compat::{
+    submit_payload_batches_durable, IngestBatch, SourceSyncContext,
+};
 
 #[derive(Debug, Deserialize, SkipprConfig, Clone)]
 pub struct DataSourceStdinPluginConfig {
-    pub mode: Option<String>,
+    #[serde(default = "StreamConsumerMode::default_batch")]
+    pub mode: StreamConsumerMode,
     pub format: Option<String>,
     pub batch_size_bytes: Option<i64>,
     pub batch_size_seconds: Option<i64>,
@@ -61,7 +65,7 @@ impl DataSourceStdinPlugin {
             namespace: None,
             cdc_rows: None,
         };
-        submit_payload_batches(ctx, vec![batch]).map(|_| ())
+        submit_payload_batches_durable(ctx, vec![batch]).map(|_| ())
     }
 }
 
@@ -73,7 +77,8 @@ impl DataSource for DataSourceStdinPlugin {
         let buffer_size = self.config.batch_size_bytes.unwrap_or(1) as usize;
         let buffer_timeout =
             Duration::from_secs(self.config.batch_size_seconds.unwrap_or(1).max(0) as u64);
-        let format = InputFormat::from_option(self.config.format.as_deref());
+        let format = InputFormat::from_option(self.config.format.as_deref())
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
 
         thread::spawn(move || {
             let stdin = io::stdin();
@@ -123,16 +128,9 @@ impl DataSource for DataSourceStdinPlugin {
             }
         });
 
-        let mode = self
-            .config
-            .mode
-            .clone()
-            .unwrap_or_else(|| "batch".to_string());
-        let stream_mode = mode.eq_ignore_ascii_case("stream");
-
         let poll = Duration::from_millis(500);
 
-        if stream_mode {
+        if self.config.mode.is_stream() {
             while RUNNING.read().load(Ordering::SeqCst) {
                 match rx.recv_timeout(poll) {
                     Ok(buffer) => {
@@ -157,16 +155,23 @@ impl DataSource for DataSourceStdinPlugin {
     }
 
     fn execution_contract(&self) -> SourceExecutionContract {
-        let stream_mode = self
-            .config
-            .mode
-            .as_deref()
-            .unwrap_or("batch")
-            .eq_ignore_ascii_case("stream");
-        if stream_mode {
+        if self.config.mode.is_stream() {
             SourceExecutionContract::stream(SourceOnceContract::HostIdleBounded)
         } else {
             SourceExecutionContract::finite()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stdin_stream_mode_is_sdk_path() {
+        let impl_src = include_str!("stdin.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(impl_src.contains("skippr_runtime_sdk::serdes::stream_mode::StreamConsumerMode"));
+        assert!(!impl_src.contains("crate::serdes::stream_mode::StreamConsumerMode"));
     }
 }

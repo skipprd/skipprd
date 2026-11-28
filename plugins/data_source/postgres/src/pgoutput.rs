@@ -1,6 +1,7 @@
 /// Decoder for the PostgreSQL pgoutput logical replication protocol.
 ///
 /// Reference: https://www.postgresql.org/docs/current/protocol-logicalrep-message-formats.html
+use std::io;
 
 #[derive(Debug, Clone)]
 pub struct PgColumn {
@@ -33,16 +34,28 @@ pub enum PgOutputMessage {
     },
 }
 
-pub fn parse(data: &[u8]) -> Option<PgOutputMessage> {
+pub fn parse(data: &[u8]) -> io::Result<Option<PgOutputMessage>> {
     if data.is_empty() {
-        return None;
+        return Err(io::Error::other("empty pgoutput XLogData"));
     }
     match data[0] {
-        b'R' => parse_relation(&data[1..]),
-        b'I' => parse_insert(&data[1..]),
-        b'U' => parse_update(&data[1..]),
-        b'D' => parse_delete(&data[1..]),
-        _ => None,
+        b'R' => parse_relation(&data[1..])
+            .ok_or_else(|| io::Error::other("malformed pgoutput Relation"))
+            .map(Some),
+        b'I' => parse_insert(&data[1..])
+            .ok_or_else(|| io::Error::other("malformed pgoutput Insert"))
+            .map(Some),
+        b'U' => parse_update(&data[1..])
+            .ok_or_else(|| io::Error::other("malformed pgoutput Update"))
+            .map(Some),
+        b'D' => parse_delete(&data[1..])
+            .ok_or_else(|| io::Error::other("malformed pgoutput Delete"))
+            .map(Some),
+        b'B' | b'C' | b'M' | b'O' | b'T' | b'Y' | b'S' | b'E' | b'A' | b'c' | b'b' | b'P'
+        | b'K' | b'r' | b'p' => Ok(None),
+        other => Err(io::Error::other(format!(
+            "unsupported pgoutput message type 0x{other:02x}"
+        ))),
     }
 }
 
@@ -128,7 +141,7 @@ fn parse_tuple(cur: &mut Cursor<'_>) -> Option<TupleData> {
                 let text = std::str::from_utf8(bytes).ok()?.to_string();
                 row.push(Some(text));
             }
-            _ => row.push(None),
+            _ => return None,
         }
     }
     Some(row)
@@ -177,10 +190,15 @@ fn parse_update(data: &[u8]) -> Option<PgOutputMessage> {
     let tag = cur.read_u8()?;
     let old_row = if tag == b'K' || tag == b'O' {
         let tuple = parse_tuple(&mut cur)?;
-        let _new_tag = cur.read_u8()?;
+        let new_tag = cur.read_u8()?;
+        if new_tag != b'N' {
+            return None;
+        }
         Some(tuple)
-    } else {
+    } else if tag == b'N' {
         None
+    } else {
+        return None;
     };
     let new_row = parse_tuple(&mut cur)?;
     Some(PgOutputMessage::Update {
@@ -227,7 +245,7 @@ mod tests {
     #[test]
     fn test_parse_relation() {
         let msg = build_relation_msg();
-        let parsed = parse(&msg).unwrap();
+        let parsed = parse(&msg).unwrap().expect("Relation");
         match parsed {
             PgOutputMessage::Relation {
                 oid,
@@ -262,7 +280,7 @@ mod tests {
         buf.extend_from_slice(&(val2.len() as u32).to_be_bytes());
         buf.extend_from_slice(val2);
 
-        let parsed = parse(&buf).unwrap();
+        let parsed = parse(&buf).unwrap().expect("Insert");
         match parsed {
             PgOutputMessage::Insert { oid, new_row } => {
                 assert_eq!(oid, 1234);
@@ -286,7 +304,7 @@ mod tests {
         buf.extend_from_slice(&(val.len() as u32).to_be_bytes());
         buf.extend_from_slice(val);
 
-        let parsed = parse(&buf).unwrap();
+        let parsed = parse(&buf).unwrap().expect("Delete");
         match parsed {
             PgOutputMessage::Delete { oid, old_row } => {
                 assert_eq!(oid, 1234);
@@ -310,7 +328,7 @@ mod tests {
         buf.extend_from_slice(val);
         buf.push(b'n');
 
-        let parsed = parse(&buf).unwrap();
+        let parsed = parse(&buf).unwrap().expect("Insert");
         match parsed {
             PgOutputMessage::Insert { new_row, .. } => {
                 assert_eq!(new_row[0], Some("1".to_string()));
@@ -321,12 +339,37 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_unknown_type_returns_none() {
-        assert!(parse(&[b'X', 0, 0, 0, 1]).is_none());
+    fn test_parse_unknown_type_is_err() {
+        let err = parse(&[b'X', 0, 0, 0, 1]).unwrap_err();
+        assert!(err.to_string().contains("unsupported pgoutput"));
     }
 
     #[test]
-    fn test_parse_empty_returns_none() {
-        assert!(parse(&[]).is_none());
+    fn test_parse_empty_is_err() {
+        let err = parse(&[]).unwrap_err();
+        assert!(err.to_string().contains("empty pgoutput"));
+    }
+
+    #[test]
+    fn test_parse_begin_is_ignored() {
+        assert!(parse(&[b'B', 0, 0, 0, 1]).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_parse_malformed_insert_is_err() {
+        let err = parse(&[b'I', 0, 0, 0, 1, b'X']).unwrap_err();
+        assert!(err.to_string().contains("malformed pgoutput Insert"));
+    }
+
+    #[test]
+    fn test_unchanged_toast_tuple_is_err() {
+        let mut buf = Vec::new();
+        buf.push(b'I');
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.push(b'N');
+        buf.extend_from_slice(&1u16.to_be_bytes());
+        buf.push(b'u');
+        let err = parse(&buf).unwrap_err();
+        assert!(err.to_string().contains("malformed pgoutput Insert"));
     }
 }

@@ -67,14 +67,18 @@ data_sinks:
 | Key | Type | Required/Default | Description |
 |---|---|---|---|
 | `url` | URL | Required | ClickHouse HTTP(S) endpoint |
-| `database` | string | Required | Database |
-| `user` | string | Required | User |
+| `database` | string | Not set | Database; omitted uses the server default |
+| `user` | string | Not set | User |
 | `password` | secret | Not set | Password as `${ENV}` |
-| `table` | string | Required | Table name |
+| `table` | string | Not set | Table name; omitted uses the pipeline namespace |
 
 ## How data lands
 
-Batches are inserted into `table`. Deduplicate on your primary key if a crash retries a batch.
+Snapshot batches insert as Apache Parquet over HTTP (`INSERT … FORMAT Parquet`). That is the only write path. Skipprd creates a `MergeTree` table when `table` does not exist. Nested columns land as ClickHouse `Tuple`, `Array`, and `Map` (never `Nullable(Array/Map/Tuple)`); dates as `Date32`; decimals as `Decimal(38, 9)`. Business-key columns used in `ORDER BY` are non-nullable.
+
+CDC uses a `ReplacingMergeTree(_skippr_version, _skippr_is_deleted)` table ordered by the business key. `_skippr_version` packs the WAL tie as seq (32 bits), ordinal (8 bits), and row (24 bits); a value that does not fit fails closed. Deletes set `_skippr_is_deleted`. Query with `FINAL` (or wait for a merge) to see the current row. Do not run CDC against a snapshot `MergeTree` table. Create a separate table, or drop the snapshot table first.
+
+A retry can write a batch again before merge. Deduplicate on your primary key, or rely on `ReplacingMergeTree` plus `FINAL` for CDC.
 
 ## Troubleshooting
 
@@ -83,6 +87,7 @@ Batches are inserted into `table`. Deduplicate on your primary key if a crash re
 | Connection refused | Check `url` and TLS |
 | Authentication failed | Export the password variable in this shell |
 | Table missing | Grant `CREATE` or create the table first |
+| ClickHouse CDC requires ReplacingMergeTree | CDC will not write to a snapshot `MergeTree` table. Use a different `table`, or drop the snapshot table first. |
 
 ## Next steps
 

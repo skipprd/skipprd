@@ -114,6 +114,10 @@ impl DataSink for FileSinkRuntimePlugin {
                 schema_fingerprint: String::new(),
                 cdc_ctx,
                 source_contract: None,
+                sync_phase: skippr_runtime_sdk::plugins::cdc::derive_sync_phase_from_ctx(
+                    cdc_ctx,
+                    skippr_runtime_sdk::plugins::cdc::SourceIngestPhase::LiveStream,
+                ),
             },
         )
         .await
@@ -638,6 +642,7 @@ mod tests {
                     schema_fingerprint: "copy".to_string(),
                     cdc_ctx: None,
                     source_contract: None,
+                    sync_phase: skippr_runtime_sdk::plugins::cdc::SyncPhase::LiveCdc,
                 },
             )
             .await
@@ -708,6 +713,7 @@ mod tests {
             schema_fingerprint: "fp".to_string(),
             cdc_ctx: None,
             source_contract: None,
+            sync_phase: skippr_runtime_sdk::plugins::cdc::SyncPhase::LiveCdc,
         })
         .unwrap();
         let (legacy_output_file, _, _) =

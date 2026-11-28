@@ -114,11 +114,10 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 | `sasl_password` | secret | — | SASL password as a `${NAME}` reference. |
 | `mode` | string | `stream` | `stream` keeps consuming until Skipprd stops. `batch` stops after `idle_timeout_seconds` with no new message, which suits scheduled jobs that drain a backlog. |
 | `idle_timeout_seconds` | integer | `5` | In `batch` mode, seconds without a message before the source finishes. |
-| `format` | string | `json` | How each message value is parsed: `json`, `csv`, or `xml`. See [What gets synced](#what-gets-synced). |
+| `format` | string | `json` | `json`, `avro`, `csv`, `xml`, `debezium_json`, or `debezium_avro`. Same values as the [Kafka destination](/connectors/outputs/kafka) (`csv` and `xml` are source-only). See [What gets synced](#what-gets-synced). |
 | `cdc_mode` | string | `snapshot` | `snapshot` lands messages as plain appended records. `cdc_only` attaches change metadata to each record for [change data capture](/cdc/). `snapshot_then_cdc` is rejected because Kafka has no snapshot to read. |
-| `debezium_format` | boolean | `false` | With `cdc_mode: cdc_only`, unwrap Debezium change envelopes. See [Debezium change events](#debezium-change-events). |
-| `batch_size_bytes` | integer | — | Not used by this connector. Each message is written individually; tune landing batches with the pipeline [buffer thresholds](/configuration/buffering). |
-| `batch_size_seconds` | integer | — | Not used by this connector. |
+| `batch_size_bytes` | integer | — | Flush the Kafka source when buffered payload bytes reach this size. |
+| `batch_size_seconds` | integer | — | Flush the Kafka source when this many seconds have elapsed since the last flush. |
 
 ### Environment variables
 
@@ -134,7 +133,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 - a JSON array becomes one record per element;
 - newline-delimited JSON becomes one record per line.
 
-Messages with an empty value (tombstones) are skipped. With `format: csv`, each message is parsed as its own CSV document, so include the header row in every message.
+Messages with an empty value (tombstones) are skipped. With `format: csv`, each message is parsed as its own CSV document, so include the header row in every message. With `format: avro`, each message is an Avro Object Container File (binary). JSON, CSV, and XML must be UTF-8.
 
 **Namespace.** All records land in the namespace `kafka.<topic>`, for example `kafka.orders`. Your destination turns the namespace into a table name.
 
@@ -148,7 +147,7 @@ Messages with an empty value (tombstones) are skipped. With `format: csv`, each 
 
 ### Debezium change events
 
-Set `cdc_mode: cdc_only` and `debezium_format: true` to consume a Debezium topic. For each envelope, Skipprd reads `op` and lands:
+Set `cdc_mode: cdc_only` and `format: debezium_json` (or `debezium_avro`) to consume a Debezium topic. For each envelope, Skipprd reads `op` and lands:
 
 | `op` | Lands as | Row data |
 |---|---|---|
@@ -157,7 +156,9 @@ Set `cdc_mode: cdc_only` and `debezium_format: true` to consume a Debezium topic
 | `d` | delete | `before` |
 | `r` | snapshot read | `after` |
 
-Each record's event ID is its topic, partition, and offset. A message that isn't valid JSON lands unchanged as an insert.
+Each record's event ID is its topic, partition, and offset. `source.txId` becomes the WAL source transaction id. A payload that isn't a Debezium envelope fails the read; Skipprd does not silently land it as an insert.
+
+`json` and `avro` match the [Kafka destination](/connectors/outputs/kafka) row payloads. Use those when Skipprd produced the topic, or when the producer wrote vanilla JSON or Avro.
 
 ## Troubleshooting
 

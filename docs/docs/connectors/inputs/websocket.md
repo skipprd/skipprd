@@ -82,7 +82,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 | `ping_interval_seconds` | integer | — | Not yet applied to the connection. |
 | `mode` | string | `stream` | `stream` stays connected until Skipprd stops or the server closes. `batch` disconnects after `idle_timeout_seconds` with no new message. |
 | `idle_timeout_seconds` | integer | `5` | In `batch` mode, seconds without a message before the source finishes. |
-| `format` | string | `json` | How each message is parsed: `json`, `csv`, or `xml`. |
+| `format` | string | `json` | How each message is parsed: `json`, `csv`, `xml`, or `avro`. |
 | `batch_size_bytes` | integer | — | Not used by this connector. Each message is written individually; tune landing batches with the pipeline [buffer thresholds](/configuration/buffering). |
 | `batch_size_seconds` | integer | — | Not used by this connector. |
 
@@ -94,7 +94,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 
 ## What gets synced
 
-**Records.** Text messages land as received. Binary messages are read as UTF-8 text. Empty messages and ping and pong frames are skipped. With the default `format: json`, a JSON object becomes one record and a JSON array becomes one record per element.
+**Records.** Text messages land as received. Binary messages land as bytes. Empty messages and ping and pong frames are skipped. With the default `format: json`, a JSON object becomes one record and a JSON array becomes one record per element. With `format: avro`, send a binary Avro Object Container File.
 
 **Namespace.** All records land in the namespace `websocket.<host>`, using the host from `url`, for example `websocket.feeds.internal`.
 

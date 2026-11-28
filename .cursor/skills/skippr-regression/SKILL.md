@@ -89,7 +89,7 @@ cargo build --release -p skipprd --bin skipprd \
   -p skippr-plugin-data-sink-file \
   -p skippr-plugin-data-sink-duckdb
 export SKIPPRD_BIN="$PWD/target/release/skipprd"
-python3 tests/perf/run.py --scenario ingest-a-duckdb,copy-b-json-json,copy-py-stamp-json-json,copy-py-site-lookup,ingest-py-site-duckdb,ingest-py-sql-compose-duckdb,ingest-json-parquet,ingest-csv-duckdb,duckdb-ndjson,duckdb-csv,duckdb-json-array,duckdb-insert-values,ingest-sql-compose-duckdb,ingest-sql-filter-duckdb,ingest-sql-compose-stream-duckdb,ingest-create-table-both-duckdb,ingest-create-table-both-stream-duckdb,ingest-migrate-rename-duckdb,ingest-migrate-rename-stream-duckdb --scale smoke
+python3 tests/perf/run.py --scenario ingest-a-duckdb,copy-b-json-json,copy-py-stamp-json-json,copy-py-site-lookup,ingest-py-site-duckdb,ingest-py-sql-compose-duckdb,ingest-json-parquet,ingest-csv-duckdb,ingest-avro-duckdb,ingest-parquet-duckdb,duckdb-ndjson,duckdb-csv,duckdb-json-array,duckdb-insert-values,ingest-sql-compose-duckdb,ingest-sql-filter-duckdb,ingest-sql-compose-stream-duckdb,ingest-create-table-both-duckdb,ingest-create-table-both-stream-duckdb,ingest-migrate-rename-duckdb,ingest-migrate-rename-stream-duckdb --scale smoke
 ```
 
 Duckdb Iceberg is enough for A on a laptop. SkipprLake needs DynamoDB Local
@@ -97,8 +97,21 @@ Duckdb Iceberg is enough for A on a laptop. SkipprLake needs DynamoDB Local
 missing. DuckDB baseline cells generate NDJSON/CSV/JSON-array/INSERT SQL on
 the fly (no checked-in fixtures). NDJSON and CSV COPY are DuckDB's fast
 ingest paths; a nested JSON array and per-row INSERT VALUES are the slow
-ones. Compare those to skipprd File JSON → DuckDB (`ingest-a-duckdb`) and
-File CSV → DuckDB (`ingest-csv-duckdb`).
+ones. Compare those to skipprd File JSON → DuckDB (`ingest-a-duckdb`),
+File CSV → DuckDB (`ingest-csv-duckdb`), and File Avro → DuckDB
+(`ingest-avro-duckdb`). File/S3 json, csv, and avro into DuckDB and
+SkipprLake are on `linux_matrix` (`ingest-csv-skipprlake`,
+`ingest-avro-skipprlake`, `ingest-s3-duckdb`, `ingest-s3-csv-duckdb`,
+`ingest-s3-csv-skipprlake`, `ingest-s3-avro-duckdb`,
+`ingest-s3-avro-skipprlake`). Kafka `json` / `avro` / `debezium_json` →
+DuckDB needs Docker (`ingest-kafka-json-duckdb`, `ingest-kafka-avro-duckdb`,
+`ingest-kafka-debezium-json-duckdb`). File parquet → DuckDB / SkipprLake
+(`ingest-parquet-duckdb`, `ingest-parquet-skipprlake`) is the Arrow IPC ingest
+path. File JSON and File parquet → ClickHouse (`ingest-a-clickhouse`,
+`ingest-parquet-clickhouse`), File JSON → Kafka (`ingest-file-kafka`), and
+Postgres `cdc_mode: snapshot` → SkipprLake / ClickHouse
+(`ingest-pg-snapshot-skipprlake`, `ingest-pg-snapshot-clickhouse`) are
+`linux_matrix` Docker cells; skip them locally when Docker is down.
 
 ### GitHub
 
@@ -107,7 +120,8 @@ engine tag). One host build and one frame-pointer build serve ingest/copy and
 query cells. GitHub jobs run on GitHub-hosted Linux x86 (`ubuntu-latest`) —
 not the Mac self-hosted runner. Local smoke stays on this Mac. Profiling
 cells on that same Linux runner: flamegraph (ingest-A, copy-B,
-json→parquet, flatten, SQL compose File and Stdin, CREATE TABLE File and
+json→parquet, File parquet → DuckDB, File JSON → ClickHouse, File JSON →
+Kafka, flatten, SQL compose File and Stdin, CREATE TABLE File and
 Stdin, migrate rename historical and in-stream), heaptrack (ingest-A,
 copy-B, json→parquet), perf-stat (ingest-A, copy-B, json→parquet).
 `linux_matrix` still runs every catalog cell: each `transform.compute`

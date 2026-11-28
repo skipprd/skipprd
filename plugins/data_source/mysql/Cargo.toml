@@ -8,12 +8,14 @@ name = "skippr-plugin-data-source-mysql"
 path = "src/main.rs"
 
 [dependencies]
+arrow.workspace = true
 async-trait.workspace = true
 datafusion.workspace = true
 clap.workspace = true
 tokio.workspace = true
 skippr-runtime-sdk.workspace = true
 
+chrono = "0.4.44"
 futures = "0.3.25"
 mysql_async = { version = "0.34" }
 serde.workspace = true

@@ -102,7 +102,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 | `region` | string | AWS credential chain | AWS region, for example `us-east-1`. Falls back to `AWS_REGION` or your profile. |
 | `endpoint_url` | string | — | Custom Kinesis endpoint, for example `http://localhost:4566` for LocalStack. |
 | `mode` | string | `batch` | `batch` reads until no shard returns records and every shard reports it is caught up, then finishes. `stream` keeps reading, backing off from 100 ms up to 5 seconds while the stream is idle. |
-| `format` | string | `json` | How each record's data is parsed: `json`, `csv`, or `xml`. |
+| `format` | string | `json` | How each record's data is parsed: `json`, `csv`, `xml`, or `avro`. |
 | `batch_size_bytes` | integer | `1024000` | Per shard, Skipprd writes buffered records to the WAL and saves its shard position each time this many bytes accumulate, and whenever a read round returns nothing. |
 | `batch_size_seconds` | integer | — | Not used by this connector. |
 
@@ -115,7 +115,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 
 ## What gets synced
 
-**Records.** Skipprd reads each Kinesis record's data blob as UTF-8 text and ignores the partition key and arrival timestamp. With the default `format: json`, a JSON object becomes one record, a JSON array becomes one record per element, and newline-delimited JSON becomes one record per line.
+**Records.** Skipprd reads each Kinesis record's data blob and ignores the partition key and arrival timestamp. With the default `format: json`, a JSON object becomes one record, a JSON array becomes one record per element, and newline-delimited JSON becomes one record per line. JSON, CSV, and XML must be UTF-8. With `format: avro`, the blob is an Avro Object Container File.
 
 **Namespace.** All records land in the namespace `kinesis.<stream_name>`, for example `kinesis.clickstream`.
 

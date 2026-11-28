@@ -13,15 +13,12 @@ tokio.workspace = true
 skippr-runtime-sdk.workspace = true
 skippr-cdc.workspace = true
 bytes.workspace = true
-hex.workspace = true
 parquet.workspace = true
 
 arrow.workspace = true
 async-trait = "0.1.77"
-dashmap = "5.5.3"
 datafusion.workspace = true
 futures = "0.3.25"
-once_cell = "1.17.0"
 reqwest = { workspace = true }
 serde.workspace = true
 serde_derive = "1.0.105"
@@ -35,11 +32,11 @@ supports_schema = true
 
 [package.metadata.skippr-plugin.sink_capability]
 name = "Clickhouse"
-max_sessions_per_child = 1
+max_sessions_per_child = 8
 guarantee_tier = "CdcEncodedOnly"
 can_manage_skippr_columns = true
-can_maintain_tombstone_tables = true
-can_compare_order_tokens = true
+can_maintain_tombstone_tables = false
+can_compare_order_tokens = false
 supports_transactions = false
 retry_semantics = "AtLeastOnce"
 grouping_support = "CdcEncodedBatches"

@@ -197,6 +197,13 @@ class DataSourceAdRollAdsStreamProfile:
     def __hash__(self) -> int: ...
 
 @final
+class DataSourceAmqpStreamConsumerMode:
+    STREAM: ClassVar[DataSourceAmqpStreamConsumerMode]
+    BATCH: ClassVar[DataSourceAmqpStreamConsumerMode]
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
 class DataSourceAppleSearchAdsStreamProfile:
     MINIMAL: ClassVar[DataSourceAppleSearchAdsStreamProfile]
     STANDARD: ClassVar[DataSourceAppleSearchAdsStreamProfile]
@@ -290,10 +297,35 @@ class DataSourceHubspotCrmOnViolation:
     def __hash__(self) -> int: ...
 
 @final
+class DataSourceKafkaStreamConsumerMode:
+    STREAM: ClassVar[DataSourceKafkaStreamConsumerMode]
+    BATCH: ClassVar[DataSourceKafkaStreamConsumerMode]
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class DataSourceKafkaKafkaSourceFormat:
+    JSON: ClassVar[DataSourceKafkaKafkaSourceFormat]
+    AVRO: ClassVar[DataSourceKafkaKafkaSourceFormat]
+    DEBEZIUMJSON: ClassVar[DataSourceKafkaKafkaSourceFormat]
+    DEBEZIUMAVRO: ClassVar[DataSourceKafkaKafkaSourceFormat]
+    CSV: ClassVar[DataSourceKafkaKafkaSourceFormat]
+    XML: ClassVar[DataSourceKafkaKafkaSourceFormat]
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
 class DataSourceKafkaSourceCdcMode:
     SNAPSHOT: ClassVar[DataSourceKafkaSourceCdcMode]
     SNAPSHOTTHENCDC: ClassVar[DataSourceKafkaSourceCdcMode]
     CDCONLY: ClassVar[DataSourceKafkaSourceCdcMode]
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class DataSourceKinesisStreamConsumerMode:
+    STREAM: ClassVar[DataSourceKinesisStreamConsumerMode]
+    BATCH: ClassVar[DataSourceKinesisStreamConsumerMode]
     def __eq__(self, other: object, /) -> bool: ...
     def __hash__(self) -> int: ...
 
@@ -326,6 +358,13 @@ class DataSourceMongodbSourceCdcMode:
     SNAPSHOT: ClassVar[DataSourceMongodbSourceCdcMode]
     SNAPSHOTTHENCDC: ClassVar[DataSourceMongodbSourceCdcMode]
     CDCONLY: ClassVar[DataSourceMongodbSourceCdcMode]
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class DataSourceMqttStreamConsumerMode:
+    STREAM: ClassVar[DataSourceMqttStreamConsumerMode]
+    BATCH: ClassVar[DataSourceMqttStreamConsumerMode]
     def __eq__(self, other: object, /) -> bool: ...
     def __hash__(self) -> int: ...
 
@@ -388,6 +427,20 @@ class DataSourceShopifyAdminStreamProfile:
     MINIMAL: ClassVar[DataSourceShopifyAdminStreamProfile]
     CONSOLEDEFAULT: ClassVar[DataSourceShopifyAdminStreamProfile]
     FULL: ClassVar[DataSourceShopifyAdminStreamProfile]
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class DataSourceSqsStreamConsumerMode:
+    STREAM: ClassVar[DataSourceSqsStreamConsumerMode]
+    BATCH: ClassVar[DataSourceSqsStreamConsumerMode]
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class DataSourceStdinStreamConsumerMode:
+    STREAM: ClassVar[DataSourceStdinStreamConsumerMode]
+    BATCH: ClassVar[DataSourceStdinStreamConsumerMode]
     def __eq__(self, other: object, /) -> bool: ...
     def __hash__(self) -> int: ...
 
@@ -461,6 +514,13 @@ class DataSourceSumUpOnViolation:
     def __hash__(self) -> int: ...
 
 @final
+class DataSourceWebsocketStreamConsumerMode:
+    STREAM: ClassVar[DataSourceWebsocketStreamConsumerMode]
+    BATCH: ClassVar[DataSourceWebsocketStreamConsumerMode]
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
 class DataSourceXAdsStreamProfile:
     MINIMAL: ClassVar[DataSourceXAdsStreamProfile]
     STANDARD: ClassVar[DataSourceXAdsStreamProfile]
@@ -495,6 +555,15 @@ class DataSourceXeroAccountingPrivacyProfile:
 class DataSourceXeroAccountingOnViolation:
     DROP: ClassVar[DataSourceXeroAccountingOnViolation]
     DEADLETTER: ClassVar[DataSourceXeroAccountingOnViolation]
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
+class DataSinkKafkaKafkaSinkFormat:
+    JSON: ClassVar[DataSinkKafkaKafkaSinkFormat]
+    AVRO: ClassVar[DataSinkKafkaKafkaSinkFormat]
+    DEBEZIUMJSON: ClassVar[DataSinkKafkaKafkaSinkFormat]
+    DEBEZIUMAVRO: ClassVar[DataSinkKafkaKafkaSinkFormat]
     def __eq__(self, other: object, /) -> bool: ...
     def __hash__(self) -> int: ...
 
@@ -591,6 +660,7 @@ DataSinkConfig: TypeAlias = (
     | DataSinkDuckdb
     | DataSinkFile
     | DataSinkGcs
+    | DataSinkKafka
     | DataSinkMotherduck
     | DataSinkPostgres
     | DataSinkRedshift
@@ -1805,7 +1875,7 @@ class DataSourceAmqp:
         routing_key: str | None = None,
         consumer_tag: str | None = None,
         prefetch_count: int | None = None,
-        mode: str | None = None,
+        mode: DataSourceAmqpStreamConsumerMode | None = None,
         idle_timeout_seconds: int | None = None,
         format: str | None = None,
         batch_size_bytes: int | None = None,
@@ -1836,7 +1906,7 @@ class DataSourceAmqp:
     """YAML key `consumer_tag`."""
     prefetch_count: int | None
     """YAML key `prefetch_count`."""
-    mode: str | None
+    mode: DataSourceAmqpStreamConsumerMode | None
     """YAML key `mode`."""
     idle_timeout_seconds: int | None
     """YAML key `idle_timeout_seconds`."""
@@ -2694,13 +2764,12 @@ class DataSourceKafka:
         sasl_mechanism: str | None = None,
         sasl_username: str | None = None,
         sasl_password: EnvRef | None = None,
-        mode: str | None = None,
+        mode: DataSourceKafkaStreamConsumerMode | None = None,
         idle_timeout_seconds: int | None = None,
-        format: str | None = None,
+        format: DataSourceKafkaKafkaSourceFormat | None = None,
         batch_size_bytes: int | None = None,
         batch_size_seconds: int | None = None,
         cdc_mode: DataSourceKafkaSourceCdcMode | None = None,
-        debezium_format: bool | None = None,
     ) -> DataSourceKafka:
         """Args:
             brokers: YAML key `brokers`.
@@ -2716,8 +2785,7 @@ class DataSourceKafka:
             format: YAML key `format`.
             batch_size_bytes: YAML key `batch_size_bytes`.
             batch_size_seconds: YAML key `batch_size_seconds`.
-            cdc_mode: YAML key `cdc_mode`.
-            debezium_format: YAML key `debezium_format`."""
+            cdc_mode: YAML key `cdc_mode`."""
         ...
     brokers: str
     """YAML key `brokers`."""
@@ -2735,11 +2803,11 @@ class DataSourceKafka:
     """YAML key `sasl_username`."""
     sasl_password: EnvRef | None
     """YAML key `sasl_password`."""
-    mode: str | None
+    mode: DataSourceKafkaStreamConsumerMode | None
     """YAML key `mode`."""
     idle_timeout_seconds: int | None
     """YAML key `idle_timeout_seconds`."""
-    format: str | None
+    format: DataSourceKafkaKafkaSourceFormat | None
     """YAML key `format`."""
     batch_size_bytes: int | None
     """YAML key `batch_size_bytes`."""
@@ -2747,8 +2815,6 @@ class DataSourceKafka:
     """YAML key `batch_size_seconds`."""
     cdc_mode: DataSourceKafkaSourceCdcMode | None
     """YAML key `cdc_mode`."""
-    debezium_format: bool | None
-    """YAML key `debezium_format`."""
 
 @final
 class DataSourceKinesis:
@@ -2758,7 +2824,7 @@ class DataSourceKinesis:
         stream_name: str,
         region: str | None = None,
         endpoint_url: str | None = None,
-        mode: str | None = None,
+        mode: DataSourceKinesisStreamConsumerMode | None = None,
         format: str | None = None,
         batch_size_bytes: int | None = None,
         batch_size_seconds: int | None = None,
@@ -2778,7 +2844,7 @@ class DataSourceKinesis:
     """YAML key `region`."""
     endpoint_url: str | None
     """YAML key `endpoint_url`."""
-    mode: str | None
+    mode: DataSourceKinesisStreamConsumerMode | None
     """YAML key `mode`."""
     format: str | None
     """YAML key `format`."""
@@ -3096,7 +3162,7 @@ class DataSourceMqtt:
         qos: int | None = None,
         username: str | None = None,
         password: EnvRef | None = None,
-        mode: str | None = None,
+        mode: DataSourceMqttStreamConsumerMode | None = None,
         idle_timeout_seconds: int | None = None,
         format: str | None = None,
         batch_size_bytes: int | None = None,
@@ -3130,7 +3196,7 @@ class DataSourceMqtt:
     """YAML key `username`."""
     password: EnvRef | None
     """YAML key `password`."""
-    mode: str | None
+    mode: DataSourceMqttStreamConsumerMode | None
     """YAML key `mode`."""
     idle_timeout_seconds: int | None
     """YAML key `idle_timeout_seconds`."""
@@ -3189,6 +3255,7 @@ class DataSourceMysql:
         *,
         connection_string: EnvRef,
         tables: list[str] | None = None,
+        batch_size_rows: int | None = None,
         format: str | None = None,
         batch_size_bytes: int | None = None,
         batch_size_seconds: int | None = None,
@@ -3199,6 +3266,7 @@ class DataSourceMysql:
         """Args:
             connection_string: YAML key `connection_string`.
             tables: YAML key `tables`.
+            batch_size_rows: YAML key `batch_size_rows`.
             format: YAML key `format`.
             batch_size_bytes: YAML key `batch_size_bytes`.
             batch_size_seconds: YAML key `batch_size_seconds`.
@@ -3214,6 +3282,8 @@ class DataSourceMysql:
         ...
     @tables.setter
     def tables(self, value: list[str] | None) -> None: ...
+    batch_size_rows: int | None
+    """YAML key `batch_size_rows`."""
     format: str | None
     """YAML key `format`."""
     batch_size_bytes: int | None
@@ -3358,6 +3428,7 @@ class DataSourceRedshift:
         db_user: str | None = None,
         tables: list[str] | None = None,
         query: str | None = None,
+        batch_size_rows: int | None = None,
         region: str | None = None,
         format: str | None = None,
         batch_size_bytes: int | None = None,
@@ -3370,6 +3441,7 @@ class DataSourceRedshift:
             db_user: YAML key `db_user`.
             tables: YAML key `tables`.
             query: YAML key `query`.
+            batch_size_rows: YAML key `batch_size_rows`.
             region: YAML key `region`.
             format: YAML key `format`.
             batch_size_bytes: YAML key `batch_size_bytes`.
@@ -3391,6 +3463,8 @@ class DataSourceRedshift:
     def tables(self, value: list[str] | None) -> None: ...
     query: str | None
     """YAML key `query`."""
+    batch_size_rows: int | None
+    """YAML key `batch_size_rows`."""
     region: str | None
     """YAML key `region`."""
     format: str | None
@@ -3704,7 +3778,7 @@ class DataSourceSqs:
         queue_url: str,
         region: str | None = None,
         endpoint_url: str | None = None,
-        mode: str | None = None,
+        mode: DataSourceSqsStreamConsumerMode | None = None,
         format: str | None = None,
         batch_size_bytes: int | None = None,
         batch_size_seconds: int | None = None,
@@ -3724,7 +3798,7 @@ class DataSourceSqs:
     """YAML key `region`."""
     endpoint_url: str | None
     """YAML key `endpoint_url`."""
-    mode: str | None
+    mode: DataSourceSqsStreamConsumerMode | None
     """YAML key `mode`."""
     format: str | None
     """YAML key `format`."""
@@ -3763,7 +3837,7 @@ class DataSourceStdin:
     def __new__(
         cls,
         *,
-        mode: str | None = None,
+        mode: DataSourceStdinStreamConsumerMode | None = None,
         format: str | None = None,
         batch_size_bytes: int | None = None,
         batch_size_seconds: int | None = None,
@@ -3774,7 +3848,7 @@ class DataSourceStdin:
             batch_size_bytes: YAML key `batch_size_bytes`.
             batch_size_seconds: YAML key `batch_size_seconds`."""
         ...
-    mode: str | None
+    mode: DataSourceStdinStreamConsumerMode | None
     """YAML key `mode`."""
     format: str | None
     """YAML key `format`."""
@@ -3917,7 +3991,7 @@ class DataSourceWebsocket:
         url: str,
         headers: dict[str, str] | None = None,
         ping_interval_seconds: int | None = None,
-        mode: str | None = None,
+        mode: DataSourceWebsocketStreamConsumerMode | None = None,
         idle_timeout_seconds: int | None = None,
         format: str | None = None,
         batch_size_bytes: int | None = None,
@@ -3943,7 +4017,7 @@ class DataSourceWebsocket:
     def headers(self, value: dict[str, str] | None) -> None: ...
     ping_interval_seconds: int | None
     """YAML key `ping_interval_seconds`."""
-    mode: str | None
+    mode: DataSourceWebsocketStreamConsumerMode | None
     """YAML key `mode`."""
     idle_timeout_seconds: int | None
     """YAML key `idle_timeout_seconds`."""
@@ -4447,6 +4521,51 @@ class DataSinkGcs:
     """YAML key `service_account_key_path`."""
     format: str | None
     """YAML key `format`."""
+
+@final
+class DataSinkKafka:
+    def __new__(
+        cls,
+        *,
+        brokers: str,
+        topic: str | None = None,
+        topic_prefix: str | None = None,
+        format: DataSinkKafkaKafkaSinkFormat | None = None,
+        schema_registry_url: str | None = None,
+        security_protocol: str | None = None,
+        sasl_mechanism: str | None = None,
+        sasl_username: str | None = None,
+        sasl_password: EnvRef | None = None,
+    ) -> DataSinkKafka:
+        """Args:
+            brokers: YAML key `brokers`.
+            topic: YAML key `topic`.
+            topic_prefix: YAML key `topic_prefix`.
+            format: YAML key `format`.
+            schema_registry_url: YAML key `schema_registry_url`.
+            security_protocol: YAML key `security_protocol`.
+            sasl_mechanism: YAML key `sasl_mechanism`.
+            sasl_username: YAML key `sasl_username`.
+            sasl_password: YAML key `sasl_password`."""
+        ...
+    brokers: str
+    """YAML key `brokers`."""
+    topic: str | None
+    """YAML key `topic`."""
+    topic_prefix: str | None
+    """YAML key `topic_prefix`."""
+    format: DataSinkKafkaKafkaSinkFormat | None
+    """YAML key `format`."""
+    schema_registry_url: str | None
+    """YAML key `schema_registry_url`."""
+    security_protocol: str | None
+    """YAML key `security_protocol`."""
+    sasl_mechanism: str | None
+    """YAML key `sasl_mechanism`."""
+    sasl_username: str | None
+    """YAML key `sasl_username`."""
+    sasl_password: EnvRef | None
+    """YAML key `sasl_password`."""
 
 @final
 class DataSinkMotherduck:

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -44,21 +44,20 @@ use crate::runtime_plugins::protocol::{
     RuntimeSinkPayloadMode, RuntimeSourceConfig, RuntimeSourceIngestWindow, SchemaDelta,
     SchemaNamespaceDelta, SinkAck, SinkChunk, SinkRunRequest, SinkWriteStats, SourceEvent,
     SourceStartRequest, COMMIT_RECEIPT_VERSION, MAX_RUNTIME_SINK_CHUNK_BYTES,
-    RUNTIME_PROTOCOL_VERSION, SKIPPR_RUNTIME_CONTROL_ADDR_ENV, SKIPPR_RUNTIME_DATA_ADDR_ENV,
-    SKIPPR_RUNTIME_OFFSET_ADDR_ENV, SKIPPR_RUNTIME_SESSION_TOKEN_ENV,
+    RUNTIME_PROTOCOL_VERSION, RUNTIME_SINK_PAYLOAD_CHUNK_BYTES, SKIPPR_RUNTIME_CONTROL_ADDR_ENV,
+    SKIPPR_RUNTIME_DATA_ADDR_ENV, SKIPPR_RUNTIME_OFFSET_ADDR_ENV, SKIPPR_RUNTIME_SESSION_TOKEN_ENV,
 };
 use crate::runtime_plugins::schema_state::{
     apply_runtime_source_schema_state, bump_pipeline_schema_version, current_runtime_schema_state,
     runtime_schema_namespace_version,
 };
-use crate::runtime_plugins::sdk::{
-    decode_record_batch_stream_with_stats, encode_record_batch_stream_with_stats,
-    encode_record_batches,
-};
+use crate::runtime_plugins::sdk::{decode_record_batch_stream_with_stats, encode_record_batches};
 use crate::runtime_plugins::wire::{
     decode_payload, read_frame, write_frame, MAX_RUNTIME_FRAME_BYTES,
 };
 use crate::sink_apply_identity::SinkApplyEnvelopeV2;
+use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use futures::StreamExt;
 
 #[derive(Clone, Debug)]
 pub struct ResolvedRuntimePlugin {
@@ -632,7 +631,7 @@ fn build_source_start_request_for_pipeline(
             pipeline_name,
             execution_mode,
             RuntimeBinding::Primary,
-        ),
+        )?,
         config: source_config,
         once: source_once || execution_mode == RuntimeExecutionMode::Discover,
         source_ingest_window: runtime_source_ingest_window(),
@@ -642,12 +641,7 @@ fn build_source_start_request_for_pipeline(
 fn runtime_source_ingest_window() -> RuntimeSourceIngestWindow {
     let worker_cap = runtime_source_blocking_spawn_cap().max(1);
     let wal_cap = crate::buffer::wal_writer::queue_capacity().max(1);
-    let default_max = worker_cap.saturating_add(wal_cap).clamp(2, 64);
-    let max_in_flight_requests = std::env::var("RUNTIME_SOURCE_MAX_IN_FLIGHT_REQUESTS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value >= 2)
-        .unwrap_or(default_max);
+    let max_in_flight_requests = worker_cap.saturating_add(wal_cap).clamp(2, 64);
     RuntimeSourceIngestWindow {
         max_in_flight_requests,
         max_in_flight_bytes: 512 * 1024 * 1024,
@@ -733,12 +727,7 @@ fn ingest_source_payload_batches_into_core(
 }
 
 fn runtime_source_blocking_spawn_cap() -> usize {
-    Config::getenv("INGEST_THREADS", "")
-        .parse::<usize>()
-        .ok()
-        .filter(|value| *value > 0)
-        .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
-        .unwrap_or(4)
+    Config::ingest_threads_or(num_cpus::get().max(1))
 }
 
 /// Pause new payload intake when WAL pending plus ingest outstanding already
@@ -1166,6 +1155,13 @@ pub async fn sync_runtime_input_plugin(
                                 crate::plugins::source_contract::namespace_source_contract,
                             )
                         });
+                        let key = crate::pipeline_backend::pipeline_key(&cfg)
+                            .map_err(io::Error::other)?;
+                        let sync_phase = crate::plugins::cdc::derive_sync_phase_from_ctx(
+                            write.cdc_ctx.as_ref(),
+                            crate::plugins::cdc::pipeline_ingest_phase(&key)
+                                .map_err(io::Error::other)?,
+                        );
                         let ctx = crate::plugins::SinkWriteContext {
                             filename: write.filename,
                             compaction_id: write.compaction_id,
@@ -1175,6 +1171,7 @@ pub async fn sync_runtime_input_plugin(
                             schema_fingerprint: write.schema_fingerprint,
                             cdc_ctx: write.cdc_ctx.as_ref(),
                             source_contract: source_contract.as_ref(),
+                            sync_phase,
                         };
                         shared_output.sync_with_context(stream, ctx).await?;
                         Ok(())
@@ -1322,7 +1319,7 @@ fn runtime_execution_context(
     pipeline_name: &str,
     execution_mode: RuntimeExecutionMode,
     binding: RuntimeBinding,
-) -> RuntimeExecutionContext {
+) -> io::Result<RuntimeExecutionContext> {
     let partition_fields = config
         .get_transform_batch_partition_fields()
         .split(',')
@@ -1360,7 +1357,33 @@ fn runtime_execution_context(
         })
         .collect();
 
-    RuntimeExecutionContext {
+    let pipeline_type = config.pipeline_type().map_err(io::Error::other)?;
+    let source = match config.get_pipeline_input_plugin_config() {
+        Ok(entry) => Some(entry.input_format()),
+        Err(err) => return Err(io::Error::other(err)),
+    };
+    let format = match binding {
+        RuntimeBinding::Primary if config.get_pipeline_config().data_sink.is_none() => None,
+        RuntimeBinding::Primary => {
+            let entry = config
+                .get_pipeline_output_plugin_config()
+                .map_err(io::Error::other)?;
+            entry
+                .resolved_output_format(binding.format_pipeline(pipeline_type), source)
+                .map_err(io::Error::other)?
+        }
+        RuntimeBinding::Deadletter => match config
+            .get_pipeline_deadletter_plugin_config()
+            .map_err(io::Error::other)?
+        {
+            Some(entry) => entry
+                .resolved_output_format(binding.format_pipeline(pipeline_type), source)
+                .map_err(io::Error::other)?,
+            None => None,
+        },
+    };
+
+    Ok(RuntimeExecutionContext {
         pipeline_name: pipeline_name.to_string(),
         workspace_name: config.get_workspace_name(),
         data_dir: config.get_data_dir(),
@@ -1372,36 +1395,11 @@ fn runtime_execution_context(
             time_partition_prefix,
             batch_time_fields,
             identity_date_columns: config.get_transform_identity_date_columns(),
-            format: {
-                let pipeline_type = binding.format_pipeline(
-                    config
-                        .pipeline_type()
-                        .expect("pipeline type was already validated"),
-                );
-                let source = config
-                    .get_pipeline_input_plugin_config()
-                    .ok()
-                    .map(|source| source.input_format());
-                let entry = match binding {
-                    RuntimeBinding::Primary => config.get_pipeline_output_plugin_config().ok(),
-                    RuntimeBinding::Deadletter => config
-                        .get_pipeline_deadletter_plugin_config()
-                        .ok()
-                        .flatten(),
-                };
-                match entry {
-                    Some(entry) => entry
-                        .resolved_output_format(pipeline_type, source)
-                        .expect("output format was already validated"),
-                    None => None,
-                }
-            },
+            format,
         },
         inject_fields,
-        pipeline_type: config
-            .pipeline_type()
-            .expect("pipeline type was already validated"),
-    }
+        pipeline_type,
+    })
 }
 
 async fn expect_install_ack(
@@ -1436,58 +1434,48 @@ fn should_retry_runtime_connection(err: &io::Error) -> bool {
         || err.contains("unexpected schema")
 }
 
-fn runtime_timeout(name: &str, default_secs: u64) -> Duration {
-    Duration::from_secs(
-        Config::getenv(name, &default_secs.to_string())
-            .parse::<u64>()
-            .ok()
-            .filter(|value| *value > 0)
-            .unwrap_or(default_secs),
-    )
-}
-
 fn runtime_sink_request_timeout() -> Duration {
-    runtime_timeout("RUNTIME_SINK_REQUEST_TIMEOUT_SECS", 600)
+    Duration::from_secs(600)
 }
 
 fn runtime_sink_schema_timeout() -> Duration {
-    runtime_timeout("RUNTIME_SINK_SCHEMA_TIMEOUT_SECS", 120)
+    Duration::from_secs(120)
 }
 
 fn runtime_sink_payload_chunk_bytes() -> usize {
-    Config::getenv(
-        "RUNTIME_SINK_PAYLOAD_CHUNK_BYTES",
-        &(64 * 1024 * 1024).to_string(),
-    )
-    .parse::<usize>()
-    .ok()
-    .filter(|value| *value > 0)
-    .unwrap_or(64 * 1024 * 1024)
-    .min(MAX_RUNTIME_SINK_CHUNK_BYTES)
-    .min(MAX_RUNTIME_FRAME_BYTES.saturating_sub(64 * 1024))
+    RUNTIME_SINK_PAYLOAD_CHUNK_BYTES
+        .min(MAX_RUNTIME_SINK_CHUNK_BYTES)
+        .min(MAX_RUNTIME_FRAME_BYTES.saturating_sub(64 * 1024))
 }
 
 fn runtime_sink_global_session_budget() -> usize {
-    Config::getenv("RUNTIME_SINK_SESSION_BUDGET", "256")
-        .parse::<usize>()
-        .ok()
-        .filter(|value| *value > 0)
-        .unwrap_or(256)
-        .clamp(1, 256)
+    let pinned = crate::metrics::counters::RUNTIME_SINK_SESSION_BUDGET_PIN.load(Ordering::Relaxed);
+    if pinned > 0 {
+        return pinned.clamp(1, crate::ingest::tuner::SINK_SESSIONS_MAX);
+    }
+    crate::ingest::tuner::apply_env_caps();
+    crate::ingest::tuner::current_flush_budget()
+        .sink_sessions
+        .clamp(
+            crate::ingest::tuner::SINK_SESSIONS_MIN,
+            crate::ingest::tuner::SINK_SESSIONS_MAX,
+        )
 }
 
 fn runtime_sink_session_target() -> usize {
-    // Compatibility mirror of the authoritative FlushBudgetSnapshot.
-    crate::ingest::tuner::apply_env_caps();
     let pinned = crate::metrics::counters::RUNTIME_SINK_POOL_TARGET_PIN.load(Ordering::Relaxed);
     let target = if pinned > 0 {
-        pinned
+        pinned.clamp(1, crate::ingest::tuner::SINK_SESSIONS_MAX)
     } else {
-        crate::metrics::counters::RUNTIME_SINK_POOL_TARGET.load(Ordering::Relaxed)
+        crate::ingest::tuner::apply_env_caps();
+        crate::ingest::tuner::current_flush_budget()
+            .sink_sessions
+            .clamp(
+                crate::ingest::tuner::SINK_SESSIONS_MIN,
+                crate::ingest::tuner::SINK_SESSIONS_MAX,
+            )
     };
-    target
-        .clamp(1, 256)
-        .min(runtime_sink_global_session_budget())
+    target.min(runtime_sink_global_session_budget())
 }
 
 fn runtime_sink_process_cap() -> usize {
@@ -1495,29 +1483,24 @@ fn runtime_sink_process_cap() -> usize {
     if pinned > 0 {
         return pinned.min(16);
     }
-    Config::getenv("RUNTIME_SINK_CONNECTION_POOL_SIZE", "16")
-        .parse::<usize>()
-        .ok()
-        .filter(|value| *value > 0)
-        .unwrap_or(16)
-        .min(16)
+    16
 }
 
+/// Hard ceiling on multiplex sessions inside one sink child. Adapter
+/// `max_sessions_per_child` is the product limit; this is the safety bound.
+const MAX_SESSIONS_PER_CHILD: usize = 16;
+
 fn runtime_sink_session_capacity(adapter_limit: usize) -> usize {
+    let adapter_limit = adapter_limit.clamp(1, MAX_SESSIONS_PER_CHILD);
     let pinned =
         crate::metrics::counters::RUNTIME_SINK_SESSIONS_PER_CHILD_PIN.load(Ordering::Relaxed);
     let requested = if pinned > 0 {
-        pinned.min(16)
+        pinned.min(MAX_SESSIONS_PER_CHILD)
     } else {
-        Config::getenv("RUNTIME_SINK_SESSIONS_PER_CHILD", "2")
-            .parse::<usize>()
-            .ok()
-            .filter(|value| *value > 0)
-            .unwrap_or(2)
-            .min(16)
+        adapter_limit
     };
     requested
-        .min(adapter_limit.max(1))
+        .min(adapter_limit)
         .min(runtime_sink_global_session_budget())
         .max(1)
 }
@@ -1543,10 +1526,10 @@ struct RuntimeSinkProcessBudgetState {
 
 /// One child-process budget shared by every runtime data sink in a pipeline.
 ///
-/// The tuner target is total sink-session demand. Each binding receives a fair
-/// share, then converts that share to child processes using its immutable
-/// adapter/session capacity. The legacy connection-pool setting is only a hard
-/// process cap; every live binding still retains one child.
+/// The tuner target is total sink-session demand (`FlushBudgetSnapshot.sink_sessions`).
+/// Each binding receives a fair share, then converts that share to child processes
+/// using its immutable adapter/session capacity under a fixed process ceiling of 16.
+/// Every live binding still retains one child.
 pub(crate) struct RuntimeSinkProcessBudget {
     pipeline_name: String,
     state: std::sync::Mutex<RuntimeSinkProcessBudgetState>,
@@ -2756,6 +2739,72 @@ pub struct RuntimeDataSinkPlugin {
     catalog_coordinator: Arc<CatalogCoordinator>,
 }
 
+struct ChunkingIpcBuffer {
+    chunk_size: usize,
+    current: Vec<u8>,
+    pending: Vec<(Vec<u8>, u64)>,
+    unassigned_rows: u64,
+    total_bytes: u64,
+}
+
+impl ChunkingIpcBuffer {
+    fn new(chunk_size: usize) -> Self {
+        Self {
+            chunk_size: chunk_size.max(1),
+            current: Vec::new(),
+            pending: Vec::new(),
+            unassigned_rows: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn note_rows(&mut self, rows: u64) {
+        self.unassigned_rows = self.unassigned_rows.saturating_add(rows);
+    }
+
+    fn take_pending(&mut self) -> Vec<(Vec<u8>, u64)> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn take_remainder(&mut self) -> Option<(Vec<u8>, u64)> {
+        if self.current.is_empty() {
+            return None;
+        }
+        let rows = std::mem::take(&mut self.unassigned_rows);
+        Some((std::mem::take(&mut self.current), rows))
+    }
+
+    fn take_finished(&mut self) -> Vec<(Vec<u8>, u64)> {
+        let mut chunks = self.take_pending();
+        if let Some(rest) = self.take_remainder() {
+            chunks.push(rest);
+        }
+        chunks
+    }
+}
+
+impl Write for ChunkingIpcBuffer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut rest = data;
+        while !rest.is_empty() {
+            let space = self.chunk_size.saturating_sub(self.current.len()).max(1);
+            let n = rest.len().min(space);
+            self.current.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            self.total_bytes = self.total_bytes.saturating_add(n as u64);
+            if self.current.len() >= self.chunk_size {
+                let rows = std::mem::take(&mut self.unassigned_rows);
+                self.pending.push((std::mem::take(&mut self.current), rows));
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl RuntimeDataSinkPlugin {
     #[doc(hidden)]
     pub fn worker_count_for_test(&self) -> usize {
@@ -2849,8 +2898,12 @@ impl RuntimeDataSinkPlugin {
                     resolved.manifest.name
                 ))
             })?;
-        let mut context =
-            runtime_execution_context(app_cfg, &pipeline_name, RuntimeExecutionMode::Sync, binding);
+        let mut context = runtime_execution_context(
+            app_cfg,
+            &pipeline_name,
+            RuntimeExecutionMode::Sync,
+            binding,
+        )?;
         if let Some(data_dir) = data_dir {
             context.data_dir = data_dir;
         }
@@ -3087,6 +3140,82 @@ impl RuntimeDataSinkPlugin {
             .await
     }
 
+    async fn send_sink_stream_payload(
+        connection: &RuntimeSinkMultiplexConnection,
+        request_id: u64,
+        mut stream: datafusion::execution::SendableRecordBatchStream,
+    ) -> io::Result<()> {
+        let chunk_size = runtime_sink_payload_chunk_bytes();
+        let mut buffer = ChunkingIpcBuffer::new(chunk_size);
+        let schema = stream.schema();
+        let mut writer = StreamWriter::try_new_with_options(
+            &mut buffer,
+            schema.as_ref(),
+            IpcWriteOptions::default(),
+        )
+        .map_err(|err| io::Error::other(err.to_string()))?;
+        let mut rows = 0u64;
+        let mut chunks = 0u32;
+        while let Some(batch_result) = stream.next().await {
+            let batch = batch_result.map_err(|err| io::Error::other(err.to_string()))?;
+            let batch_rows = batch.num_rows() as u64;
+            rows = rows.saturating_add(batch_rows);
+            writer.get_mut().note_rows(batch_rows);
+            writer
+                .write(&batch)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            for (bytes, chunk_rows) in writer.get_mut().take_pending() {
+                let sink_chunk = SinkChunk {
+                    request_id,
+                    chunk_index: chunks,
+                    row_offset: 0,
+                    rows: chunk_rows,
+                    arrow_stream_bytes: bytes,
+                };
+                sink_chunk.validate_bound().map_err(io::Error::other)?;
+                connection
+                    .send_data(&HostDataFrame::SinkChunk(sink_chunk))
+                    .await?;
+                chunks = chunks.saturating_add(1);
+                tokio::task::yield_now().await;
+            }
+        }
+        writer
+            .finish()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let mut buffer = writer
+            .into_inner()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        for (bytes, chunk_rows) in buffer.take_finished() {
+            let sink_chunk = SinkChunk {
+                request_id,
+                chunk_index: chunks,
+                row_offset: 0,
+                rows: chunk_rows,
+                arrow_stream_bytes: bytes,
+            };
+            sink_chunk.validate_bound().map_err(io::Error::other)?;
+            connection
+                .send_data(&HostDataFrame::SinkChunk(sink_chunk))
+                .await?;
+            chunks = chunks.saturating_add(1);
+        }
+        if chunks == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("runtime sink stream produced no IPC bytes request_id={request_id}"),
+            ));
+        }
+        connection
+            .send_data(&HostDataFrame::FinishSink(FinishSink {
+                request_id,
+                chunks,
+                rows,
+                bytes: buffer.total_bytes,
+            }))
+            .await
+    }
+
     async fn send_sink_raw_request(
         &self,
         request: SinkRunRequest,
@@ -3106,9 +3235,6 @@ impl RuntimeDataSinkPlugin {
         let mut retried = false;
         let mut schema_refreshes = 0usize;
         let mut stream = stream;
-        let mut encoded_bytes: Option<Vec<u8>> =
-            preencoded.as_ref().map(|(bytes, _)| bytes.clone());
-        let mut encoded_rows: Option<u64> = preencoded.as_ref().map(|(_, rows)| *rows);
         let prepare = PrepareSink {
             request_id: request.request_id,
             envelope: sink_apply_envelope(&request),
@@ -3138,27 +3264,23 @@ impl RuntimeDataSinkPlugin {
                         request_id,
                         result: PrepareSinkResult::Ready,
                     }) if request_id == request.request_id => {
-                        if encoded_bytes.is_none() {
+                        payload_started = true;
+                        if let Some((body, rows)) = preencoded.as_ref() {
+                            Self::send_sink_payload(&connection, request.request_id, body, *rows)
+                                .await?;
+                        } else {
                             let source_stream = stream.take().ok_or_else(|| {
                                 io::Error::other(
                                     "runtime sink stream was consumed before payload encoding",
                                 )
                             })?;
-                            let encoded =
-                                encode_record_batch_stream_with_stats(source_stream).await?;
-                            encoded_rows = Some(encoded.rows);
-                            encoded_bytes = Some(encoded.bytes);
+                            Self::send_sink_stream_payload(
+                                &connection,
+                                request.request_id,
+                                source_stream,
+                            )
+                            .await?;
                         }
-                        payload_started = true;
-                        Self::send_sink_payload(
-                            &connection,
-                            request.request_id,
-                            encoded_bytes
-                                .as_deref()
-                                .expect("runtime sink payload encoded"),
-                            encoded_rows.expect("runtime sink row count encoded"),
-                        )
-                        .await?;
                         session.recv().await
                     }
                     other => Ok(other),
@@ -3569,6 +3691,10 @@ impl DataSink for RuntimeDataSinkPlugin {
                 schema_fingerprint: String::new(),
                 cdc_ctx,
                 source_contract: None,
+                sync_phase: crate::plugins::cdc::derive_sync_phase_from_ctx(
+                    cdc_ctx,
+                    crate::plugins::cdc::SourceIngestPhase::LiveStream,
+                ),
             },
         )
         .await
@@ -3629,6 +3755,7 @@ impl DataSink for RuntimeDataSinkPlugin {
             source_contract,
             payload_mode: RuntimeSinkPayloadMode::FullStream,
             live_wal_segments: None,
+            sync_phase: ctx.sync_phase,
         };
         self.send_sink_request(request, Some(stream), None).await
     }
@@ -3681,6 +3808,7 @@ impl DataSink for RuntimeDataSinkPlugin {
             source_contract,
             payload_mode: RuntimeSinkPayloadMode::GroupedChunks,
             live_wal_segments: ctx.live_wal_segments,
+            sync_phase: ctx.sync_phase,
         };
         self.send_grouped_sink_request(request, reader).await
     }
@@ -3740,6 +3868,7 @@ impl DataSink for RuntimeDataSinkPlugin {
             source_contract,
             payload_mode: RuntimeSinkPayloadMode::RawBytes,
             live_wal_segments: None,
+            sync_phase: ctx.sync_phase,
         };
         self.send_sink_raw_request(request, body, rows).await
     }
@@ -3846,6 +3975,7 @@ impl DataSink for RuntimeDataSinkPlugin {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
     use super::{
@@ -3860,6 +3990,42 @@ mod tests {
     use serde::{Deserialize, Serialize};
     use serial_test::serial;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn sink_session_budget_is_tuner_not_env() {
+        let prod = include_str!("host.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(!prod.contains("getenv(\"RUNTIME_SINK_SESSION_BUDGET\""));
+        assert!(!prod.contains("getenv(\"RUNTIME_SINK_CONNECTION_POOL_SIZE\""));
+        assert!(!prod.contains("RUNTIME_SOURCE_MAX_IN_FLIGHT_REQUESTS"));
+        assert!(!prod.contains("RUNTIME_SINK_REQUEST_TIMEOUT_SECS"));
+        assert!(!prod.contains("RUNTIME_SINK_SCHEMA_TIMEOUT_SECS"));
+        assert!(prod.contains("current_flush_budget"));
+        assert!(prod.contains("SINK_SESSIONS_MAX"));
+        assert!(!prod.contains(", 256)"));
+        assert!(!prod.contains("output format was already validated"));
+        assert!(!prod.contains("pipeline type was already validated"));
+        assert!(!prod.contains("Err(_) => crate::plugins::cdc::SyncPhase::LiveCdc"));
+    }
+
+    #[test]
+    fn ipc_finish_does_not_drop_pending_chunks() {
+        use std::io::Write;
+        let mut buffer = super::ChunkingIpcBuffer::new(8);
+        buffer.write_all(&[1u8; 7]).unwrap();
+        buffer.write_all(&[2u8; 8]).unwrap();
+        let finished = buffer.take_finished();
+        assert_eq!(
+            finished.len(),
+            2,
+            "pending fill plus remainder must both ship"
+        );
+        assert_eq!(finished[0].0.len(), 8);
+        assert_eq!(finished[1].0.len(), 7);
+        assert_eq!(finished.iter().map(|(b, _)| b.len()).sum::<usize>(), 15);
+    }
 
     #[test]
     fn persist_offset_hint_does_not_fail_ingest() {
@@ -3941,9 +4107,21 @@ mod tests {
         let mut config = Config::new();
         let mut pipeline = Pipeline::default();
         pipeline.r#type = Some(crate::pipeline_type::PipelineType::Copy);
+        pipeline.data_source = Some("data_sources.in".into());
         pipeline.data_sink = Some("data_sinks.out".into());
         pipeline.deadletter_sink = Some("deadletter_sinks.dl".into());
         config.pipelines.insert("p".to_string(), pipeline);
+        config.data_sources = Some(
+            [(
+                "in".into(),
+                PluginConfigEntry {
+                    plugin_name: "File".into(),
+                    config: serde_json::json!({ "format": "csv" }),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
         config.data_sinks = Some(
             [(
                 "out".into(),
@@ -3976,13 +4154,15 @@ mod tests {
             "p",
             RuntimeExecutionMode::Sync,
             RuntimeBinding::Primary,
-        );
+        )
+        .unwrap();
         let deadletter = super::runtime_execution_context(
             &bound,
             "p",
             RuntimeExecutionMode::Sync,
             RuntimeBinding::Deadletter,
-        );
+        )
+        .unwrap();
         assert_eq!(primary.output_layout.format, Some(OutputFormat::Csv));
         assert_eq!(deadletter.output_layout.format, Some(OutputFormat::Jsonl));
         assert_eq!(
@@ -4152,6 +4332,18 @@ mod tests {
         drop(permit);
         drop(binding);
         assert_eq!(budget.active_workers(), 0);
+    }
+
+    #[test]
+    fn unpinned_session_capacity_follows_adapter_limit() {
+        let previous =
+            crate::metrics::counters::RUNTIME_SINK_SESSIONS_PER_CHILD_PIN.swap(0, Ordering::SeqCst);
+        let eight = super::runtime_sink_session_capacity(8);
+        let one = super::runtime_sink_session_capacity(1);
+        crate::metrics::counters::RUNTIME_SINK_SESSIONS_PER_CHILD_PIN
+            .store(previous, Ordering::SeqCst);
+        assert_eq!(eight, 8);
+        assert_eq!(one, 1);
     }
 
     #[test]

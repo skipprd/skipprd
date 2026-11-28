@@ -15,7 +15,7 @@ You need:
 
 - An `http://` or `https://` URL that the machine running Skipprd can reach.
 - Credentials if the endpoint needs them: a bearer token or a Basic auth username and password.
-- A response format Skipprd can parse: JSON (a single object, an array, or newline-delimited JSON), CSV, or XML. A URL containing `.gz` is decompressed as gzip.
+- A response format Skipprd can parse: JSON (a single object, an array, or newline-delimited JSON), CSV, XML, or Avro. A URL containing `.gz` is decompressed as gzip.
 
 ## Configure
 
@@ -113,7 +113,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 | `auth.token` | secret | — | Bearer token as a `${NAME}` reference. |
 | `scrape_interval_seconds` | integer | — | Seconds between fetches. Omit to fetch once per run. |
 | `scrape_timeout_seconds` | integer | `5` | Request timeout in seconds, including reading the body. |
-| `format` | string | `json` | How the response is parsed: `json`, `csv`, or `xml`. |
+| `format` | string | `json` | How the response is parsed: `json`, `csv`, `xml`, or `avro`. |
 | `batch_size_bytes` | integer | `1024000` | Multi-line responses larger than this are split on line boundaries into chunks of about this size. Newline-delimited JSON splits cleanly. For `csv`, `xml`, or a pretty-printed JSON array, set it above the largest response so the whole document stays together. |
 | `batch_size_seconds` | integer | — | Not used by this connector. |
 
@@ -125,7 +125,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 
 ## What gets synced
 
-**Records.** The response body is parsed with `format`. With the default `format: json`, a JSON object becomes one record, a JSON array becomes one record per element, and newline-delimited JSON becomes one record per line. With `format: csv`, Skipprd detects the delimiter and reads the header from the first line.
+**Records.** The response body is parsed with `format`. With the default `format: json`, a JSON object becomes one record, a JSON array becomes one record per element, and newline-delimited JSON becomes one record per line. With `format: csv`, Skipprd detects the delimiter and reads the header from the first line. With `format: avro`, the body is an Avro Object Container File.
 
 **Namespace.** All records land in the namespace `http`.
 

@@ -153,13 +153,14 @@ Set either `cluster_identifier` or `workgroup_name`, and either `tables` or `que
 | `region` | string | from the AWS credential chain | AWS region of the cluster or workgroup. |
 | `tables` | list of strings | none | Tables to read. Each entry is used as written in `SELECT * FROM <entry>`. |
 | `query` | string | none | One SQL `SELECT` to run instead of `tables`. |
-| `format` | string | `json` | Leave unset. Rows are always sent as JSON. |
+| `format` | string | `arrow_ipc` | Leave unset, or set `arrow_ipc`. Any other value is rejected. Rows are sent as Arrow IPC. |
+| `batch_size_rows` | integer | `10000` | Rows per snapshot chunk. YAML may lower this; it cannot raise the ceiling. |
 | `batch_size_bytes` | integer | none | Not used by this source. |
 | `batch_size_seconds` | integer | none | Not used by this source. |
 
 ## What gets synced
 
-**Tables.** Each entry in `tables`, or the single result of `query`. Skipprd submits each statement, waits for it to finish, and pages through the whole result before writing it, so size the machine for your largest table.
+**Tables.** Each entry in `tables`, or the single result of `query`. Skipprd submits each statement, waits for it to finish, and pages through the Data API into Arrow batches of 10,000 rows. A large table does not sit in memory as one result.
 
 **Table names.** Each table lands in a destination table named `redshift_<database>_<table>`: `public.events` in `analytics` becomes `redshift_analytics_public_events`. A `query` lands in `redshift_<database>_query`. Skipprd lowercases names and replaces characters other than letters, digits, and `_` with `_`.
 
@@ -167,16 +168,19 @@ Set either `cluster_identifier` or `workgroup_name`, and either `tables` or `que
 
 | Data API value | Arrives as |
 |---|---|
-| Integer types | number |
+| Integer types | integer |
 | `REAL`, `DOUBLE PRECISION` | number |
 | `BOOLEAN` | boolean |
-| `VARCHAR`, `CHAR`, `DECIMAL`, dates and timestamps | string, as the Data API returns them |
-| Binary (`VARBYTE`) | hexadecimal string |
-| Types the Data API returns in other forms, such as arrays | `null` |
+| `DECIMAL`, `NUMERIC` | decimal |
+| `DATE` | date |
+| `TIMESTAMP`, `TIMESTAMPTZ` | timestamp |
+| `VARCHAR`, `CHAR` | string |
+| Binary (`VARBYTE`) | binary |
+| Types the Data API returns in other forms, such as arrays | rejected; the snapshot fails closed |
 
 Run `skipprd discover` to infer column types; see [Schema discovery and evolution](/concepts/schema).
 
-**Incremental behaviour.** Skipprd records each table (or the query) as loaded once its rows are durably written. Later sync runs still execute the query on Redshift, but its rows are not loaded again. To reload, run the source under a new pipeline name, which starts with fresh progress.
+**Incremental behaviour.** Skipprd records each snapshot chunk as loaded once its rows are durably written. Later runs skip those chunks. To reload, run the source under a new pipeline name, which starts with fresh progress.
 
 **Deletes.** Not captured.
 

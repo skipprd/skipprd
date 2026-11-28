@@ -70,16 +70,19 @@ pub fn run(config: &Config, pipeline: Option<&str>) -> DoctorResult {
     };
 
     for (name, selected_pipeline) in selected {
-        match Config::validate_pipeline_registry_refs_for(config, name, selected_pipeline) {
-            Ok(()) => {
-                let sink = if selected_pipeline.data_sink.is_some() {
-                    "source+sink"
-                } else {
-                    "source, WAL-only"
-                };
-                checks.push(pass(&format!("pipeline '{name}' ({sink})")));
+        let bound = config.bind_pipeline(name);
+        let violations = bound.pipeline_dependency_violations();
+        if violations.is_empty() {
+            let sink = if selected_pipeline.data_sink.is_some() {
+                "source+sink"
+            } else {
+                "source, WAL-only"
+            };
+            checks.push(pass(&format!("pipeline '{name}' ({sink})")));
+        } else {
+            for line in violations.into_iter().filter(|line| !line.is_empty()) {
+                checks.push(fail(&line));
             }
-            Err(err) => checks.push(fail(&err)),
         }
         wal_checks(&mut checks, config, selected_pipeline);
     }
@@ -147,6 +150,14 @@ mod tests {
     use super::run;
     use crate::helpers::configuration::Config;
     use serde_json::json;
+    use serial_test::serial;
+
+    fn clear_transform_env() {
+        std::env::remove_var("TRANSFORM_BATCH_TIME_UNIT");
+        std::env::remove_var("TRANSFORM_BATCH_TIME_FIELDS");
+        std::env::remove_var("TRANSFORM_IDENTITY_DATE_COLUMNS");
+        Config::reset_envcache();
+    }
 
     fn two_pipelines_one_dangling() -> Config {
         serde_json::from_value(json!({
@@ -163,7 +174,9 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn doctor_accepts_wal_only_pipeline() {
+        clear_transform_env();
         let config: Config = serde_json::from_value(json!({
             "skippr": { "workspace": "quickstart", "skipprd_el_storage_mode": "local" },
             "pipelines": {
@@ -228,7 +241,9 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn doctor_scopes_to_named_pipeline() {
+        clear_transform_env();
         let config = two_pipelines_one_dangling();
         let whole = run(&config, None);
         assert!(!whole.ok, "{:?}", whole.checks);
@@ -258,6 +273,59 @@ mod tests {
             }),
             "{:?}",
             p2.checks
+        );
+    }
+
+    #[test]
+    fn doctor_fails_on_kafka_sink_format_csv() {
+        let config: Config = serde_json::from_value(json!({
+            "skippr": { "workspace": "quickstart", "skipprd_el_storage_mode": "local" },
+            "pipelines": {
+                "p": {
+                    "data_source": "data_sources.pipe",
+                    "data_sink": "data_sinks.k"
+                }
+            },
+            "data_sources": {
+                "pipe": { "Stdin": { "format": "json" } }
+            },
+            "data_sinks": {
+                "k": { "Kafka": { "brokers": "localhost:9092", "topic": "t", "format": "csv" } }
+            }
+        }))
+        .unwrap();
+        let result = run(&config, None);
+        assert!(!result.ok, "{:?}", result.checks);
+        assert!(
+            result
+                .checks
+                .iter()
+                .any(|c| !c.ok && c.message.contains("Kafka sink format")),
+            "{:?}",
+            result.checks
+        );
+    }
+
+    #[test]
+    fn doctor_fails_on_stdin_mode_line() {
+        let config: Config = serde_json::from_value(json!({
+            "skippr": { "workspace": "quickstart", "skipprd_el_storage_mode": "local" },
+            "pipelines": {
+                "pipe": { "data_source": "data_sources.pipe" }
+            },
+            "data_sources": {
+                "pipe": { "Stdin": { "mode": "line", "format": "json" } }
+            }
+        }))
+        .unwrap();
+        let result = run(&config, None);
+        assert!(!result.ok, "{:?}", result.checks);
+        assert!(
+            result.checks.iter().any(|c| {
+                !c.ok && (c.message.contains("stream") || c.message.contains("batch"))
+            }),
+            "{:?}",
+            result.checks
         );
     }
 

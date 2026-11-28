@@ -1,17 +1,25 @@
 use skippr_runtime_sdk::SkipprConfig;
 use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use mysql_async::consts::ColumnType;
 use mysql_async::prelude::*;
 use mysql_async::{BinlogStreamRequest, Pool, Row, Value as MysqlValue};
 use serde_derive::Deserialize;
 use serde_json::{json, Map, Value};
 use tracing::{error, info, warn};
 
+use crate::arrow_rows::MysqlArrowBuilder;
 use crate::helpers::plugin_config::PluginConfigEntry;
+use skippr_runtime_sdk::helpers::configuration::runtime_child_config;
+use skippr_runtime_sdk::helpers::snapshot_chunk::{
+    plan_integer_ranges, snapshot_batch_rows, snapshot_range_count, SnapshotChunkId,
+};
+use skippr_runtime_sdk::helpers::sql_ident::quote_mysql_ident;
 use skippr_runtime_sdk::plugins::cdc::{
     before_image, source_capabilities, BeforeImage, MutationKind, MysqlCheckpoint, WalRowMeta,
 };
@@ -19,10 +27,12 @@ use skippr_runtime_sdk::plugins::{
     DataSource, SourceCdcMode, SourceExecutionContract, SourceOnceContract,
 };
 use skippr_runtime_sdk::progress::OffsetKey;
+use skippr_runtime_sdk::snapshot::{
+    encode_arrow_ipc, replicate_snapshot_meta, submit_snapshot_chunk,
+};
 use skippr_runtime_sdk::source_compat::{
-    load_checkpoint_payload, partition_already_closed, store_checkpoint_payload,
-    submit_payload_batch_groups_durable, submit_payload_batches_durable, take_row_count_batch,
-    IngestBatch, SourceSyncContext,
+    load_checkpoint_payload, store_checkpoint_payload, submit_payload_batches_durable,
+    take_row_count_batch, IngestBatch, SourceSyncContext,
 };
 
 #[derive(Debug, Deserialize, SkipprConfig, Clone)]
@@ -30,6 +40,7 @@ pub struct DataSourceMysqlPluginConfig {
     #[skippr(secret)]
     pub connection_string: String,
     pub tables: Option<Vec<String>>,
+    pub batch_size_rows: Option<usize>,
     pub format: Option<String>,
     pub batch_size_bytes: Option<i64>,
     pub batch_size_seconds: Option<i64>,
@@ -82,73 +93,337 @@ impl DataSourceMysqlPlugin {
         Ok(tables)
     }
 
-    async fn get_database_name(conn: &mut mysql_async::Conn) -> String {
+    async fn get_database_name(conn: &mut mysql_async::Conn) -> std::io::Result<String> {
         let sql = "SELECT DATABASE()";
-        match conn.query_first::<Row, _>(sql).await {
-            Ok(Some(row)) => match row.get::<Option<String>, _>(0) {
-                Some(Some(s)) if !s.is_empty() => s,
-                _ => "unknown".to_string(),
-            },
-            _ => "unknown".to_string(),
+        let row: Row = conn
+            .query_first(sql)
+            .await
+            .map_err(|err| std::io::Error::other(format!("SELECT DATABASE() failed: {err}")))?
+            .ok_or_else(|| std::io::Error::other("SELECT DATABASE() returned no row"))?;
+        match row.get::<Option<String>, _>(0) {
+            Some(Some(s)) if !s.is_empty() => Ok(s),
+            _ => Err(std::io::Error::other(
+                "MySQL session has no current database; set DATABASE() before snapshot",
+            )),
         }
     }
 
-    fn escape_ident(ident: &str) -> String {
-        format!("`{}`", ident.replace('`', "``"))
+    async fn copy_snapshot_table(
+        pool: &Pool,
+        schema: &str,
+        table: &str,
+        table_fq: &str,
+        db_name: &str,
+        ctx: Arc<dyn SourceSyncContext>,
+        cdc_meta: Option<WalRowMeta>,
+        batch_rows: usize,
+    ) -> std::io::Result<()> {
+        let ingest_config = runtime_child_config();
+        let namespace = format!("mysql.{}.{}.{}", db_name, schema, table);
+        let source_uri = format!("mysql://{}/{}", db_name, table_fq);
+        let q_schema = quote_mysql_ident(schema);
+        let q_table = quote_mysql_ident(table);
+        let mut conn = pool
+            .get_conn()
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        let predicates = if cdc_meta.is_some() {
+            vec![None]
+        } else {
+            let preds = Self::integer_pk_predicates(&mut conn, schema, table).await?;
+            if preds.is_empty() {
+                vec![None]
+            } else {
+                preds.into_iter().map(Some).collect()
+            }
+        };
+        for (range, predicate) in predicates.into_iter().enumerate() {
+            let sql = match predicate {
+                Some(pred) => format!("SELECT * FROM {q_schema}.{q_table} WHERE {pred}"),
+                None => format!("SELECT * FROM {q_schema}.{q_table}"),
+            };
+            Self::stream_select(
+                &mut conn,
+                &sql,
+                range as u32,
+                &ingest_config,
+                ctx.as_ref(),
+                &namespace,
+                &source_uri,
+                cdc_meta.clone(),
+                batch_rows,
+            )
+            .await?;
+        }
+        conn.query_drop("COMMIT")
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        Ok(())
     }
 
-    fn json_ingest_batch(
+    async fn integer_pk_predicates(
+        conn: &mut mysql_async::Conn,
+        schema: &str,
+        table: &str,
+    ) -> std::io::Result<Vec<String>> {
+        let sql = "SELECT k.COLUMN_NAME, c.DATA_TYPE \
+                   FROM information_schema.KEY_COLUMN_USAGE k \
+                   JOIN information_schema.COLUMNS c \
+                     ON c.TABLE_SCHEMA = k.TABLE_SCHEMA \
+                    AND c.TABLE_NAME = k.TABLE_NAME \
+                    AND c.COLUMN_NAME = k.COLUMN_NAME \
+                   WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? AND k.CONSTRAINT_NAME = 'PRIMARY' \
+                   ORDER BY k.ORDINAL_POSITION";
+        let rows: Vec<Row> = conn
+            .exec(sql, (schema, table))
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        if rows.len() != 1 {
+            return Ok(Vec::new());
+        }
+        let name: String = rows[0].get(0).unwrap_or_default();
+        let data_type: String = rows[0]
+            .get::<String, _>(1)
+            .unwrap_or_default()
+            .to_lowercase();
+        if !matches!(
+            data_type.as_str(),
+            "int" | "bigint" | "mediumint" | "smallint" | "tinyint"
+        ) {
+            return Ok(Vec::new());
+        }
+        let q_name = quote_mysql_ident(&name);
+        let q_schema = quote_mysql_ident(schema);
+        let q_table = quote_mysql_ident(table);
+        let bounds: Option<Row> = conn
+            .query_first(format!(
+                "SELECT MIN({q_name}), MAX({q_name}) FROM {q_schema}.{q_table}"
+            ))
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        let Some(bounds) = bounds else {
+            return Ok(Vec::new());
+        };
+        let min: Option<i64> = bounds.get(0);
+        let max: Option<i64> = bounds.get(1);
+        let (Some(min), Some(max)) = (min, max) else {
+            return Ok(Vec::new());
+        };
+        let estimated: Option<u64> = conn
+            .exec_first(
+                "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                (schema, table),
+            )
+            .await
+            .ok()
+            .flatten();
+        let estimated = estimated.unwrap_or(0);
+        let ranges = snapshot_range_count(estimated);
+        if ranges <= 1 {
+            return Ok(Vec::new());
+        }
+        let planned = plan_integer_ranges(i128::from(min), i128::from(max), ranges);
+        let mut out = Vec::new();
+        for (lo, hi) in planned {
+            match hi {
+                None => out.push(format!("{q_name} >= {lo}")),
+                Some(hi) => out.push(format!("{q_name} >= {lo} AND {q_name} < {hi}")),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn stream_select(
+        conn: &mut mysql_async::Conn,
+        sql: &str,
+        range: u32,
+        ingest_config: &skippr_runtime_sdk::helpers::configuration::Config,
+        ctx: &dyn SourceSyncContext,
+        namespace: &str,
+        source_uri: &str,
+        cdc_meta: Option<WalRowMeta>,
+        batch_rows: usize,
+    ) -> std::io::Result<()> {
+        let mut result = conn
+            .query_iter(sql)
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        let mut builder: Option<MysqlArrowBuilder> = None;
+        let mut chunk = SnapshotChunkId::first_in_range(range);
+        while let Some(row) = result
+            .next()
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?
+        {
+            if builder.is_none() {
+                builder = Some(MysqlArrowBuilder::from_columns(row.columns_ref())?);
+            }
+            let sink = builder.as_mut().expect("builder");
+            sink.append_row(&row)?;
+            if sink.rows() >= batch_rows {
+                Self::flush_arrow(
+                    ingest_config,
+                    ctx,
+                    namespace,
+                    source_uri,
+                    chunk,
+                    sink,
+                    cdc_meta.as_ref(),
+                )?;
+                chunk = chunk.next_seq();
+            }
+        }
+        if let Some(sink) = builder.as_mut() {
+            if sink.rows() > 0 {
+                Self::flush_arrow(
+                    ingest_config,
+                    ctx,
+                    namespace,
+                    source_uri,
+                    chunk,
+                    sink,
+                    cdc_meta.as_ref(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_arrow(
+        ingest_config: &skippr_runtime_sdk::helpers::configuration::Config,
+        ctx: &dyn SourceSyncContext,
+        namespace: &str,
+        source_uri: &str,
+        chunk: SnapshotChunkId,
+        builder: &mut MysqlArrowBuilder,
+        cdc_meta: Option<&WalRowMeta>,
+    ) -> std::io::Result<()> {
+        let batch = builder.finish()?;
+        let cdc_rows = cdc_meta.map(|meta| replicate_snapshot_meta(meta, batch.num_rows()));
+        submit_snapshot_chunk(
+            ctx,
+            ingest_config,
+            namespace.to_string(),
+            chunk,
+            source_uri.to_string(),
+            &batch,
+            cdc_rows,
+        )
+    }
+
+    fn cdc_ingest_batch(
         offset_key: OffsetKey,
-        json_str: String,
+        names: Vec<String>,
+        types: Vec<ColumnType>,
+        values: &[MysqlValue],
         source_uri: String,
         namespace: Option<String>,
         cdc_rows: Option<Vec<WalRowMeta>>,
-    ) -> IngestBatch {
-        let bytes = json_str.len();
-        IngestBatch {
+    ) -> io::Result<IngestBatch> {
+        if names.len() != types.len() || names.len() != values.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "MySQL CDC row has {} names, {} types, {} values",
+                    names.len(),
+                    types.len(),
+                    values.len()
+                ),
+            ));
+        }
+        let mut builder = MysqlArrowBuilder::from_types(names, types)?;
+        for (i, value) in values.iter().enumerate() {
+            builder.append_value(i, value)?;
+        }
+        builder.finish_row();
+        let batch = builder.finish()?;
+        let data = encode_arrow_ipc(&batch)?;
+        let bytes = data.len();
+        Ok(IngestBatch::new(
+            &runtime_child_config(),
             offset_key,
-            data: json_str.into(),
+            data,
             bytes,
-            offset_pos: None,
             source_uri,
             namespace,
             cdc_rows,
-        }
+        ))
     }
 
-    fn mysql_value_to_json(v: &MysqlValue) -> Value {
+    fn binlog_mysql_values(
+        values: &mysql_async::binlog::row::BinlogRow,
+    ) -> io::Result<Vec<MysqlValue>> {
+        (0..values.len())
+            .map(|i| match values.as_ref(i) {
+                None => Ok(MysqlValue::NULL),
+                Some(bv) => MysqlValue::try_from(bv.clone()).map_err(|err| {
+                    io::Error::other(format!("MySQL CDC value at column {i}: {err}"))
+                }),
+            })
+            .collect()
+    }
+
+    fn binlog_column_names(columns: Option<&Vec<String>>, n: usize) -> io::Result<Vec<String>> {
+        let cols = columns
+            .ok_or_else(|| io::Error::other("MySQL CDC row event has no cached column names"))?;
+        if cols.len() != n {
+            return Err(io::Error::other(format!(
+                "MySQL CDC row has {n} values and {} column names",
+                cols.len()
+            )));
+        }
+        Ok(cols.clone())
+    }
+
+    fn binlog_column_types(
+        tme: &mysql_async::binlog::events::TableMapEvent<'_>,
+        n: usize,
+    ) -> io::Result<Vec<ColumnType>> {
+        (0..n)
+            .map(|i| {
+                tme.get_column_type(i)
+                    .map_err(|err| {
+                        io::Error::other(format!("MySQL CDC TableMap column {i} type: {err}"))
+                    })?
+                    .ok_or_else(|| {
+                        io::Error::other(format!("MySQL CDC TableMap is missing column {i} type"))
+                    })
+            })
+            .collect()
+    }
+
+    fn mysql_value_to_json(v: &MysqlValue) -> std::io::Result<Value> {
         match v {
-            MysqlValue::NULL => Value::Null,
-            MysqlValue::Bytes(b) => Value::String(String::from_utf8_lossy(b).into_owned()),
-            MysqlValue::Int(i) => json!(i),
-            MysqlValue::UInt(u) => json!(u),
-            MysqlValue::Float(f) => json!(f),
-            MysqlValue::Double(d) => json!(d),
-            MysqlValue::Date(y, mo, d, h, mi, s, micro) => Value::String(format!(
+            MysqlValue::NULL => Ok(Value::Null),
+            MysqlValue::Bytes(b) => {
+                String::from_utf8(b.clone())
+                    .map(Value::String)
+                    .map_err(|err| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("MySQL CDC value is not UTF-8: {err}"),
+                        )
+                    })
+            }
+            MysqlValue::Int(i) => Ok(json!(i)),
+            MysqlValue::UInt(u) => Ok(json!(u)),
+            MysqlValue::Float(f) => Ok(json!(f)),
+            MysqlValue::Double(d) => Ok(json!(d)),
+            MysqlValue::Date(y, mo, d, h, mi, s, micro) => Ok(Value::String(format!(
                 "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
                 y, mo, d, h, mi, s, micro
-            )),
+            ))),
             MysqlValue::Time(neg, days, h, mi, s, micro) => {
                 let sign = if *neg { "-" } else { "" };
-                Value::String(format!(
+                Ok(Value::String(format!(
                     "{}{} {}:{:02}:{:02}.{:06}",
                     sign, days, h, mi, s, micro
-                ))
+                )))
             }
         }
-    }
-
-    fn row_to_json(row: &Row) -> String {
-        let mut map = Map::new();
-        for i in 0..row.len() {
-            let name = row.columns_ref()[i].name_str().to_string();
-            let value = row
-                .as_ref(i)
-                .map(Self::mysql_value_to_json)
-                .unwrap_or(Value::Null);
-            map.insert(name, value);
-        }
-        serde_json::to_string(&Value::Object(map)).unwrap_or_default()
     }
 
     fn cdc_mode(&self) -> SourceCdcMode {
@@ -181,8 +456,13 @@ impl DataSourceMysqlPlugin {
                 "SHOW BINARY LOG STATUS/SHOW MASTER STATUS returned no rows; is binary logging enabled?",
             )
         })?;
-        let file: String = row.get(0).unwrap_or_default();
-        let position: u64 = row.get(1).unwrap_or(0);
+        let file: String = row
+            .get::<String, _>(0)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| std::io::Error::other("SHOW BINARY LOG STATUS File is missing"))?;
+        let position: u64 = row
+            .get::<u64, _>(1)
+            .ok_or_else(|| std::io::Error::other("SHOW BINARY LOG STATUS Position is missing"))?;
         Ok((file, position))
     }
 
@@ -241,21 +521,26 @@ impl DataSourceMysqlPlugin {
     fn binlog_row_to_map(
         columns: Option<&Vec<String>>,
         values: &mysql_async::binlog::row::BinlogRow,
-    ) -> Map<String, Value> {
+    ) -> std::io::Result<Map<String, Value>> {
         let mut map = Map::new();
         for i in 0..values.len() {
             let col_name = columns
-                .and_then(|cols| cols.get(i))
-                .cloned()
-                .unwrap_or_else(|| format!("col_{}", i));
-            let json_val = values
-                .as_ref(i)
-                .and_then(|bv| MysqlValue::try_from(bv.clone()).ok())
-                .map(|v| Self::mysql_value_to_json(&v))
-                .unwrap_or(Value::Null);
+                .and_then(|cols| cols.get(i).cloned())
+                .ok_or_else(|| {
+                    io::Error::other(format!("MySQL CDC before-image is missing column {i}"))
+                })?;
+            let json_val = match values.as_ref(i) {
+                Some(bv) => {
+                    let v = MysqlValue::try_from(bv.clone()).map_err(|err| {
+                        std::io::Error::other(format!("MySQL CDC column {col_name}: {err}"))
+                    })?;
+                    Self::mysql_value_to_json(&v)?
+                }
+                None => Value::Null,
+            };
             map.insert(col_name, json_val);
         }
-        map
+        Ok(map)
     }
 
     fn json_scalar_bytes(value: &Value) -> Vec<u8> {
@@ -332,7 +617,7 @@ impl DataSourceMysqlPlugin {
             .await
             .map_err(|e| std::io::Error::other(format!("MySQL connect: {}", e)))?;
 
-        let db_name = Self::get_database_name(&mut conn).await;
+        let db_name = Self::get_database_name(&mut conn).await?;
 
         // Check for stored checkpoint to enable resume
         let checkpoint_key = format!("mysql:{}:binlog", db_name);
@@ -383,8 +668,7 @@ impl DataSourceMysqlPlugin {
         let anchor_token = Self::binlog_order_token(0, binlog_pos);
         let anchor_event_id = format!("{}:{}", binlog_file, binlog_pos).into_bytes();
 
-        const SNAPSHOT_BATCH_ROWS: usize = 10_000;
-
+        let meta = WalRowMeta::new(MutationKind::Snapshot, anchor_event_id, anchor_token);
         for table_fq in &tables {
             let parts: Vec<&str> = table_fq.splitn(2, '.').collect();
             let (schema, table) = if parts.len() == 2 {
@@ -392,63 +676,18 @@ impl DataSourceMysqlPlugin {
             } else {
                 (db_name.as_str(), parts[0])
             };
-
-            let offset_key = OffsetKey {
-                namespace: format!("mysql:{}.{}.{}", db_name, schema, table),
-                partition: table_fq.clone(),
-            };
-
-            if partition_already_closed(ctx.as_ref(), &offset_key)? {
-                info!("CDC snapshot: skipping already-ingested {}", table_fq);
-                continue;
-            }
-
             info!("CDC snapshot: reading {}", table_fq);
-
-            let q_schema = Self::escape_ident(schema);
-            let q_table = Self::escape_ident(table);
-            let query_sql = format!("SELECT * FROM {}.{}", q_schema, q_table);
-
-            let rows: Vec<Row> = match conn.query(query_sql.as_str()).await {
-                Ok(r) => r,
-                Err(e) => {
-                    error!("Failed to query table {}: {}", table_fq, e);
-                    continue;
-                }
-            };
-
-            info!("CDC snapshot: {} rows from {}", rows.len(), table_fq);
-
-            let mut current_batch: Vec<IngestBatch> = Vec::new();
-            let mut batch_groups: Vec<Vec<IngestBatch>> = Vec::new();
-
-            for row in &rows {
-                let json_str = Self::row_to_json(row);
-
-                current_batch.push(Self::json_ingest_batch(
-                    offset_key.clone(),
-                    json_str,
-                    format!("mysql://{}/{}", db_name, table_fq),
-                    Some(table.to_string()),
-                    Some(vec![WalRowMeta::new(
-                        MutationKind::Snapshot,
-                        anchor_event_id.clone(),
-                        anchor_token.clone(),
-                    )]),
-                ));
-
-                if let Some(full) = take_row_count_batch(&mut current_batch, SNAPSHOT_BATCH_ROWS) {
-                    batch_groups.push(full);
-                }
-            }
-
-            if !current_batch.is_empty() {
-                batch_groups.push(current_batch);
-            }
-
-            if !batch_groups.is_empty() {
-                submit_payload_batch_groups_durable(ctx.as_ref(), batch_groups)?;
-            }
+            Self::copy_snapshot_table(
+                &pool,
+                schema,
+                table,
+                table_fq,
+                &db_name,
+                Arc::clone(&ctx),
+                Some(meta.clone()),
+                snapshot_batch_rows(self.config.batch_size_rows),
+            )
+            .await?;
         }
 
         if should_run_snapshot {
@@ -515,8 +754,9 @@ impl DataSourceMysqlPlugin {
             let event = match event_result {
                 Ok(e) => e,
                 Err(e) => {
-                    error!("MySQL CDC: binlog event error: {}", e);
-                    continue;
+                    return Err(std::io::Error::other(format!(
+                        "MySQL CDC: binlog event error: {e}"
+                    )));
                 }
             };
 
@@ -534,10 +774,13 @@ impl DataSourceMysqlPlugin {
 
             let event_data = match event.read_data() {
                 Ok(Some(d)) => d,
-                Ok(None) => continue,
+                Ok(None) => {
+                    return Err(std::io::Error::other("MySQL CDC: row event has no payload"));
+                }
                 Err(e) => {
-                    error!("MySQL CDC: failed to parse binlog event: {}", e);
-                    continue;
+                    return Err(std::io::Error::other(format!(
+                        "MySQL CDC: failed to parse binlog event: {e}"
+                    )));
                 }
             };
 
@@ -545,20 +788,15 @@ impl DataSourceMysqlPlugin {
             // into EventData::RowsEvent in mysql_common).
             let rows_data = match event_data {
                 mysql_async::binlog::events::EventData::RowsEvent(r) => r,
-                _ => continue,
+                _ => {
+                    return Err(std::io::Error::other(format!(
+                        "MySQL CDC: event type {evt_raw} did not decode as RowsEvent"
+                    )));
+                }
             };
 
             let table_id = rows_data.table_id();
-            let tme = match binlog_stream.get_tme(table_id) {
-                Some(t) => t,
-                None => {
-                    warn!(
-                        "MySQL CDC: no cached TableMapEvent for table_id {}",
-                        table_id
-                    );
-                    continue;
-                }
-            };
+            let tme = require_table_map(binlog_stream.get_tme(table_id), table_id)?;
 
             let tme_db = tme.database_name().to_string();
             let tme_table = tme.table_name().to_string();
@@ -577,8 +815,9 @@ impl DataSourceMysqlPlugin {
                 let (before, after) = match row_result {
                     Ok(pair) => pair,
                     Err(e) => {
-                        error!("MySQL CDC: row parse error: {}", e);
-                        continue;
+                        return Err(std::io::Error::other(format!(
+                            "MySQL CDC: row parse error: {e}"
+                        )));
                     }
                 };
 
@@ -590,7 +829,7 @@ impl DataSourceMysqlPlugin {
                                 "MySQL CDC UPDATE is missing the binlog before-image (require binlog_row_image=FULL)",
                             ));
                         };
-                        let old_map = Self::binlog_row_to_map(columns, old);
+                        let old_map = Self::binlog_row_to_map(columns, old)?;
                         Some(
                             Self::before_from_json_map(&old_map, &pk_names).ok_or_else(|| {
                                 std::io::Error::other(
@@ -607,7 +846,7 @@ impl DataSourceMysqlPlugin {
                         };
                         Some(
                             Self::before_from_json_map(
-                                &Self::binlog_row_to_map(columns, old),
+                                &Self::binlog_row_to_map(columns, old)?,
                                 &pk_names,
                             )
                             .ok_or_else(|| {
@@ -637,12 +876,13 @@ impl DataSourceMysqlPlugin {
                     }));
                 };
 
-                let payload_map = Self::binlog_row_to_map(columns, &values);
-                let json_str =
-                    serde_json::to_string(&Value::Object(payload_map)).unwrap_or_default();
-                let batch = Self::json_ingest_batch(
+                let mysql_values = Self::binlog_mysql_values(&values)?;
+                let n = mysql_values.len();
+                let batch = Self::cdc_ingest_batch(
                     offset_key.clone(),
-                    json_str,
+                    Self::binlog_column_names(columns, n)?,
+                    Self::binlog_column_types(&tme, n)?,
+                    &mysql_values,
                     format!("mysql://{}/{}", db_name, fq_table),
                     Some(tme_table.clone()),
                     Some(Self::cdc_wal_rows(
@@ -651,7 +891,7 @@ impl DataSourceMysqlPlugin {
                         order_token.clone(),
                         row_before,
                     )),
-                );
+                )?;
 
                 submit_payload_batches_durable(ctx.as_ref(), vec![batch])?;
             }
@@ -681,32 +921,22 @@ impl DataSourceMysqlPlugin {
     ) -> std::io::Result<()> {
         info!("MySQL input plugin starting sync");
 
-        let (_pool, mut conn) = match Self::connect_pool(&self.config).await {
-            Ok(c) => c,
-            Err(e) => {
-                error!("Failed to connect to MySQL: {}", e);
-                return Ok(());
-            }
-        };
+        let (pool, mut conn) = Self::connect_pool(&self.config)
+            .await
+            .map_err(|e| std::io::Error::other(format!("MySQL connect: {e}")))?;
 
-        let db_name = Self::get_database_name(&mut conn).await;
+        let db_name = Self::get_database_name(&mut conn).await?;
 
         let tables = match &self.config.tables {
             Some(t) => t.clone(),
-            None => match Self::discover_tables(&mut conn).await {
-                Ok(t) => {
-                    info!("Discovered {} tables from MySQL", t.len());
-                    t
-                }
-                Err(e) => {
-                    error!("Failed to discover MySQL tables: {}", e);
-                    return Ok(());
-                }
-            },
+            None => {
+                let t = Self::discover_tables(&mut conn).await.map_err(|e| {
+                    std::io::Error::other(format!("Failed to discover MySQL tables: {e}"))
+                })?;
+                info!("Discovered {} tables from MySQL", t.len());
+                t
+            }
         };
-
-        const DEFAULT_BATCH_ROWS: usize = 10_000;
-        let batch_size = DEFAULT_BATCH_ROWS;
 
         for table_fq in &tables {
             let parts: Vec<&str> = table_fq.splitn(2, '.').collect();
@@ -715,71 +945,27 @@ impl DataSourceMysqlPlugin {
             } else {
                 (db_name.as_str(), parts[0])
             };
-
-            let namespace = format!("mysql.{}.{}.{}", db_name, schema, table);
-            let offset_key = OffsetKey {
-                namespace: format!("mysql:{}.{}.{}", db_name, schema, table),
-                partition: table_fq.clone(),
+            info!("Ingesting table: {}", table_fq);
+            let meta = if cdc_tag {
+                Some(WalRowMeta::new(
+                    MutationKind::Snapshot,
+                    table_fq.as_bytes().to_vec(),
+                    table_fq.as_bytes().to_vec(),
+                ))
+            } else {
+                None
             };
-
-            if partition_already_closed(ctx.as_ref(), &offset_key)? {
-                info!("Skipping already-ingested table: {}", table_fq);
-                continue;
-            }
-
-            info!("Ingesting table: {} -> namespace: {}", table_fq, namespace);
-
-            let q_schema = Self::escape_ident(schema);
-            let q_table = Self::escape_ident(table);
-            let query_sql = format!("SELECT * FROM {}.{}", q_schema, q_table);
-
-            let rows: Vec<Row> = match conn.query(query_sql.as_str()).await {
-                Ok(r) => r,
-                Err(e) => {
-                    error!("Failed to query table {}: {}", table_fq, e);
-                    continue;
-                }
-            };
-
-            info!("Read {} rows from {}", rows.len(), table_fq);
-
-            let mut current_batch: Vec<IngestBatch> = Vec::new();
-            let mut batch_groups: Vec<Vec<IngestBatch>> = Vec::new();
-
-            for (row_idx, row) in rows.iter().enumerate() {
-                let json_str = Self::row_to_json(row);
-
-                let cdc_rows = if cdc_tag {
-                    let event_id = format!("{}:{}", table_fq, row_idx).into_bytes();
-                    Some(vec![WalRowMeta::new(
-                        MutationKind::Snapshot,
-                        event_id.clone(),
-                        event_id,
-                    )])
-                } else {
-                    None
-                };
-
-                current_batch.push(Self::json_ingest_batch(
-                    offset_key.clone(),
-                    json_str,
-                    format!("mysql://{}/{}", db_name, table_fq),
-                    Some(table.to_string()),
-                    cdc_rows,
-                ));
-
-                if let Some(full) = take_row_count_batch(&mut current_batch, batch_size) {
-                    batch_groups.push(full);
-                }
-            }
-
-            if !current_batch.is_empty() {
-                batch_groups.push(current_batch);
-            }
-
-            if !batch_groups.is_empty() {
-                submit_payload_batch_groups_durable(ctx.as_ref(), batch_groups)?;
-            }
+            Self::copy_snapshot_table(
+                &pool,
+                schema,
+                table,
+                table_fq,
+                &db_name,
+                Arc::clone(&ctx),
+                meta,
+                snapshot_batch_rows(self.config.batch_size_rows),
+            )
+            .await?;
         }
 
         info!("MySQL input plugin sync complete");
@@ -825,6 +1011,14 @@ impl DataSource for DataSourceMysqlPlugin {
     }
 }
 
+fn require_table_map<T>(tme: Option<T>, table_id: u64) -> io::Result<T> {
+    tme.ok_or_else(|| {
+        io::Error::other(format!(
+            "MySQL CDC: no cached TableMapEvent for table_id {table_id}"
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,6 +1051,44 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_uses_one_consistent_transaction() {
+        let src = include_str!("mysql.rs");
+        let prod = src.split("#[cfg(test)]").next().expect("production source");
+        assert!(prod.contains("START TRANSACTION WITH CONSISTENT SNAPSHOT"));
+        assert!(!prod.contains("JoinSet"));
+        assert!(!prod.contains("consistent_snapshot: false"));
+        assert!(!prod.contains("from_utf8_lossy"));
+    }
+
+    #[test]
+    fn binlog_decode_does_not_invent_names_or_nulls() {
+        assert!(DataSourceMysqlPlugin::binlog_column_names(None, 1).is_err());
+        assert!(DataSourceMysqlPlugin::binlog_column_names(Some(&vec!["id".into()]), 2).is_err());
+        let prod = include_str!("mysql.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(!prod.contains("unwrap_or(MysqlValue::NULL)"));
+        assert!(!prod.contains("unwrap_or(ColumnType::MYSQL_TYPE_STRING)"));
+        assert!(!prod.contains("format!(\"col_{i}\")"));
+    }
+
+    #[test]
+    fn missing_table_map_fails_closed() {
+        let err = require_table_map(None::<()>, 9).unwrap_err();
+        assert!(err.to_string().contains("table_id 9"));
+        let prod = include_str!("mysql.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(
+            !prod.contains("MySQL CDC: no cached TableMapEvent for table_id {}"),
+            "missing TableMapEvent must not warn-and-continue"
+        );
+        assert!(prod.contains("require_table_map(binlog_stream.get_tme(table_id), table_id)"));
+    }
+
+    #[test]
     fn test_binlog_order_token_encodes_big_endian() {
         let token = DataSourceMysqlPlugin::binlog_order_token(1, 0);
         let expected: u64 = 1u64 << 32;
@@ -865,12 +1097,14 @@ mod tests {
 
     #[test]
     fn cdc_row_submit_is_one_batch_without_source_transaction_id() {
-        let batch = DataSourceMysqlPlugin::json_ingest_batch(
+        let batch = DataSourceMysqlPlugin::cdc_ingest_batch(
             OffsetKey {
                 namespace: "mysql:db.s.t".into(),
                 partition: "s.t".into(),
             },
-            "{\"id\":1}".into(),
+            vec!["id".into()],
+            vec![ColumnType::MYSQL_TYPE_LONG],
+            &[MysqlValue::Int(1)],
             "mysql://db/s.t".into(),
             Some("t".into()),
             Some(DataSourceMysqlPlugin::cdc_wal_rows(
@@ -879,13 +1113,39 @@ mod tests {
                 vec![0, 0, 0, 1],
                 None,
             )),
-        );
+        )
+        .unwrap();
         let rows = batch.cdc_rows.as_ref().unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].source_transaction_id.is_none());
         assert!(rows[0].before.is_none());
         let submit = vec![batch];
         assert_eq!(submit.len(), 1);
+    }
+
+    #[test]
+    fn cdc_row_arrow_keeps_int64() {
+        let batch = DataSourceMysqlPlugin::cdc_ingest_batch(
+            OffsetKey {
+                namespace: "mysql:db.s.t".into(),
+                partition: "s.t".into(),
+            },
+            vec!["id".into()],
+            vec![ColumnType::MYSQL_TYPE_LONG],
+            &[MysqlValue::Int(1)],
+            "mysql://db/s.t".into(),
+            Some("t".into()),
+            None,
+        )
+        .unwrap();
+        let reader =
+            arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(batch.data), None)
+                .unwrap();
+        let rb = reader.into_iter().next().unwrap().unwrap();
+        assert_eq!(
+            rb.schema().field(0).data_type(),
+            &arrow::datatypes::DataType::Int64
+        );
     }
 
     #[test]
@@ -934,12 +1194,14 @@ mod tests {
 
     #[test]
     fn snapshot_row_count_batches_do_not_invent_a_source_transaction_id() {
-        let mut current = vec![DataSourceMysqlPlugin::json_ingest_batch(
+        let mut current = vec![DataSourceMysqlPlugin::cdc_ingest_batch(
             OffsetKey {
                 namespace: "mysql:db.s.t".into(),
                 partition: "s.t".into(),
             },
-            "{\"id\":1}".into(),
+            vec!["id".into()],
+            vec![ColumnType::MYSQL_TYPE_LONG],
+            &[MysqlValue::Int(1)],
             "mysql://db/s.t".into(),
             Some("t".into()),
             Some(vec![WalRowMeta::new(
@@ -947,7 +1209,8 @@ mod tests {
                 b"snap".to_vec(),
                 vec![0; 8],
             )]),
-        )];
+        )
+        .unwrap()];
         let full = take_row_count_batch(&mut current, 1).unwrap();
         assert_eq!(full.len(), 1);
         assert!(full[0].cdc_rows.as_ref().unwrap()[0]

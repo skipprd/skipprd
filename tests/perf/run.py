@@ -15,6 +15,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +32,9 @@ from catalog import load_catalog, required_perf_for, scenario_kind  # noqa: E402
 from skipprd_cli import log_args  # noqa: E402
 from fixtures import (  # noqa: E402
     expected_amount_sum,
+    exact_arrow_record,
+    kafka_payload_bytes,
+    source_ext as fixture_ext,
     write_csv,
     write_insert_sql,
     write_json_array,
@@ -50,7 +56,16 @@ PIPELINE = "perf_cell"
 STORE_TABLE = "skippr-perf-catalog"
 DDB_PORT = 18021
 DDB_CONTAINER = "skippr-perf-ddb"
+KAFKA_PORT = 19092
+KAFKA_CONTAINER = "skippr-perf-kafka"
+KAFKA_TOPIC = "events"
+KAFKA_TABLE = "kafka_events"
 PG_APPEND_PORT = 15433
+PG_SNAPSHOT_PORT = 15434
+PG_SNAPSHOT_CONTAINER = "skippr-perf-pg-src"
+CH_HTTP_PORT = 18123
+CH_CONTAINER = "skippr-perf-ch"
+KAFKA_SINK_TOPIC = "events"
 COMMAND_TIMEOUT_SECONDS = 600
 
 
@@ -342,7 +357,7 @@ def write_skippr_yml(
     elif source_kind == "Stdin":
         source_block = """    Stdin:
       format: json
-      mode: line
+      mode: batch
       batch_size_bytes: 1048576
 """
     elif source_kind == "Socket":
@@ -355,13 +370,41 @@ def write_skippr_yml(
 """
     elif source_kind == "S3":
         extra = extra_source or {}
+        s3_format = extra.get("source_format") or "json"
         source_block = f"""    S3:
       s3_bucket: {extra["s3_bucket"]}
       s3_prefix: {extra["s3_prefix"]}
       endpoint_url: {extra["endpoint_url"]}
       region: auto
-      format: json
+      format: {s3_format}
       batch_size_bytes: 2048000
+"""
+    elif source_kind == "Kafka":
+        extra = extra_source or {}
+        kafka_format = extra.get("source_format") or "json"
+        idle = extra.get("idle_timeout_seconds") or "15"
+        source_block = f"""    Kafka:
+      brokers: {extra["brokers"]}
+      topic: {extra["topic"]}
+      group_id: {extra["group_id"]}
+      auto_offset_reset: earliest
+      security_protocol: PLAINTEXT
+      mode: batch
+      idle_timeout_seconds: {idle}
+      format: {kafka_format}
+      batch_size_bytes: 1048576
+"""
+    elif source_kind == "Postgres":
+        extra = extra_source or {}
+        source_block = f"""    Postgres:
+      host: 127.0.0.1
+      port: {extra.get("port") or PG_SNAPSHOT_PORT}
+      user: postgres
+      password: postgres
+      database: {extra.get("database") or "skippr_src"}
+      tables:
+      - events
+      cdc_mode: snapshot
 """
     else:
         raise PerfError(source_kind)
@@ -397,6 +440,22 @@ def write_skippr_yml(
         sink_block = f"""    File:
       output_dir: {output_dir}
       format: {file_format}
+"""
+    elif sink == "clickhouse":
+        sink_block = f"""    Clickhouse:
+      url: http://127.0.0.1:{CH_HTTP_PORT}
+      database: default
+      user: default
+"""
+    elif sink == "kafka":
+        extra = extra_source or {}
+        brokers = extra.get("kafka_brokers") or f"127.0.0.1:{KAFKA_PORT}"
+        topic = extra.get("kafka_topic") or KAFKA_SINK_TOPIC
+        sink_block = f"""    Kafka:
+      brokers: {brokers}
+      topic: {topic}
+      format: json
+      security_protocol: PLAINTEXT
 """
     else:
         raise PerfError(sink)
@@ -448,6 +507,256 @@ def ddb_local_env(port: int, skipprlake_token: str) -> dict[str, str]:
         "AWS_EC2_METADATA_DISABLED": "true",
         "SKIPPRLAKE_TOKEN": skipprlake_token,
     }
+
+
+def start_kafka() -> str:
+    docker = shutil.which("docker")
+    if not docker:
+        raise PerfError("docker is required")
+    subprocess.run([docker, "rm", "-f", KAFKA_CONTAINER], check=False, capture_output=True)
+    cmd = [
+        docker,
+        "run",
+        "-d",
+        "--name",
+        KAFKA_CONTAINER,
+        "-p",
+        f"{KAFKA_PORT}:9094",
+        "-e",
+        "KAFKA_CFG_NODE_ID=0",
+        "-e",
+        "KAFKA_CFG_PROCESS_ROLES=controller,broker",
+        "-e",
+        "KAFKA_CFG_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094",
+        "-e",
+        "KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092,EXTERNAL://127.0.0.1:19092",
+        "-e",
+        "KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT",
+        "-e",
+        "KAFKA_CFG_CONTROLLER_QUORUM_VOTERS=0@localhost:9093",
+        "-e",
+        "KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER",
+        "-e",
+        "KAFKA_CFG_INTER_BROKER_LISTENER_NAME=PLAINTEXT",
+        "bitnami/kafka:3.7",
+    ]
+    subprocess.run(cmd, check=True)
+    try:
+        from kafka import KafkaProducer
+    except ImportError as err:
+        raise PerfError("kafka-python is required for Kafka ingest cells") from err
+    brokers = f"127.0.0.1:{KAFKA_PORT}"
+    last_err = ""
+    for _ in range(60):
+        try:
+            producer = KafkaProducer(
+                bootstrap_servers=brokers,
+                api_version_auto_timeout_ms=2000,
+                request_timeout_ms=5000,
+            )
+            producer.close()
+            return brokers
+        except Exception as err:
+            last_err = str(err)
+            time.sleep(1)
+    raise PerfError(f"kafka {KAFKA_CONTAINER} did not become ready: {last_err}")
+
+
+def stop_kafka() -> None:
+    docker = shutil.which("docker")
+    if docker:
+        subprocess.run([docker, "rm", "-f", KAFKA_CONTAINER], check=False, capture_output=True)
+
+
+def clickhouse_http(sql: str) -> str:
+    query = urllib.parse.urlencode({"query": sql, "user": "default"})
+    url = f"http://127.0.0.1:{CH_HTTP_PORT}/?{query}"
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            return resp.read().decode("utf-8")
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode("utf-8", "replace")
+        raise PerfError(f"clickhouse HTTP {err.code}: {detail}") from err
+
+
+def start_clickhouse() -> None:
+    docker = shutil.which("docker")
+    if not docker:
+        raise PerfError("docker is required")
+    subprocess.run([docker, "rm", "-f", CH_CONTAINER], check=False, capture_output=True)
+    subprocess.run(
+        [
+            docker,
+            "run",
+            "-d",
+            "--name",
+            CH_CONTAINER,
+            "-p",
+            f"{CH_HTTP_PORT}:8123",
+            "clickhouse/clickhouse-server:24.8",
+        ],
+        check=True,
+    )
+    last_err = ""
+    for _ in range(60):
+        try:
+            if clickhouse_http("SELECT 1").strip() == "1":
+                return
+        except Exception as err:  # noqa: BLE001 — probe until HTTP is up
+            last_err = str(err)
+        time.sleep(1)
+    raise PerfError(f"clickhouse {CH_CONTAINER} did not become ready: {last_err}")
+
+
+def stop_clickhouse() -> None:
+    docker = shutil.which("docker")
+    if docker:
+        subprocess.run([docker, "rm", "-f", CH_CONTAINER], check=False, capture_output=True)
+
+
+def clickhouse_ident(name: str) -> str:
+    return "`" + name.replace("`", "``") + "`"
+
+
+def clickhouse_count_sum() -> tuple[int, int]:
+    tables = [line.strip() for line in clickhouse_http("SHOW TABLES").splitlines() if line.strip()]
+    if not tables:
+        raise PerfError("clickhouse: no tables after sync")
+    name = clickhouse_ident(tables[0])
+    count = int(clickhouse_http(f"SELECT count() FROM {name}").strip())
+    summed = int(float(clickhouse_http(f"SELECT coalesce(sum(amount), 0) FROM {name}").strip()))
+    return count, summed
+
+
+def kafka_row_amount(obj: Any) -> int:
+    if not isinstance(obj, dict):
+        return 0
+    if "amount" in obj:
+        return int(obj["amount"])
+    payload = obj.get("payload")
+    if isinstance(payload, dict):
+        after = payload.get("after") if isinstance(payload.get("after"), dict) else payload
+        if isinstance(after, dict) and "amount" in after:
+            return int(after["amount"])
+    after = obj.get("after")
+    if isinstance(after, dict) and "amount" in after:
+        return int(after["amount"])
+    return 0
+
+
+def consume_kafka_json(brokers: str, topic: str, rows: int) -> tuple[int, int]:
+    try:
+        from kafka import KafkaConsumer
+    except ImportError as err:
+        raise PerfError("kafka-python is required for Kafka destination cells") from err
+    consumer = KafkaConsumer(
+        topic,
+        bootstrap_servers=brokers,
+        auto_offset_reset="earliest",
+        enable_auto_commit=False,
+        consumer_timeout_ms=30_000,
+        isolation_level="read_committed",
+        group_id=f"skippr-perf-sink-{os.getpid()}",
+    )
+    count = 0
+    summed = 0
+    try:
+        for msg in consumer:
+            obj = json.loads(msg.value)
+            if isinstance(obj, list):
+                count += len(obj)
+                summed += sum(kafka_row_amount(item) for item in obj)
+            else:
+                count += 1
+                summed += kafka_row_amount(obj)
+            if count >= rows:
+                break
+    finally:
+        consumer.close()
+    return count, summed
+
+
+def load_postgres_events(name: str, db: str, rows: int) -> None:
+    docker = shutil.which("docker")
+    if not docker:
+        raise PerfError("docker is required")
+    subprocess.run(
+        [
+            docker,
+            "exec",
+            name,
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            db,
+            "-c",
+            "CREATE TABLE events (id BIGINT PRIMARY KEY, name TEXT NOT NULL, amount BIGINT NOT NULL);",
+        ],
+        check=True,
+    )
+    lines = ["id,name,amount"]
+    for index in range(1, rows + 1):
+        rec = exact_arrow_record(index)
+        lines.append(f"{rec['id']},{rec['name']},{rec['amount']}")
+    payload = "\n".join(lines) + "\n"
+    subprocess.run(
+        [
+            docker,
+            "exec",
+            "-i",
+            name,
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            db,
+            "-c",
+            "COPY events FROM STDIN WITH (FORMAT csv, HEADER true)",
+        ],
+        input=payload,
+        text=True,
+        check=True,
+    )
+
+
+def bronze_scan_table(warehouse: Path) -> str:
+    bronze = warehouse / "bronze"
+    if not bronze.is_dir():
+        raise PerfError(f"missing bronze dir {bronze}")
+    tables: list[Path] = []
+    for meta_dir in bronze.rglob("metadata"):
+        if meta_dir.is_dir() and any(meta_dir.glob("*.json")):
+            tables.append(meta_dir.parent)
+    if len(tables) != 1:
+        names = [str(path.relative_to(bronze)) for path in tables]
+        raise PerfError(f"expected one bronze Iceberg table, got {names or 'none'}")
+    return str(tables[0].relative_to(bronze))
+
+
+def stop_postgres(name: str) -> None:
+    docker = shutil.which("docker")
+    if docker:
+        subprocess.run([docker, "rm", "-f", name], check=False, capture_output=True)
+
+
+def produce_kafka(brokers: str, topic: str, fmt: str, rows: int) -> None:
+    try:
+        from kafka import KafkaProducer
+    except ImportError as err:
+        raise PerfError("kafka-python is required for Kafka ingest cells") from err
+    producer = KafkaProducer(
+        bootstrap_servers=brokers,
+        linger_ms=50,
+        batch_size=1_048_576,
+        acks="all",
+    )
+    try:
+        for index in range(1, rows + 1):
+            producer.send(topic, kafka_payload_bytes(fmt, exact_arrow_record(index)))
+        producer.flush(30)
+    finally:
+        producer.close()
 
 
 def start_postgres(name: str, port: int, db: str, extra_args: list[str]) -> None:
@@ -857,7 +1166,7 @@ def run_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: Pat
     aggregates = transform_compute_of(scenario)
     py = transform_py_of(scenario)
     source_format = str(scenario.get("source_format") or "json")
-    source_ext = "csv" if source_format == "csv" else "json"
+    source_ext = fixture_ext(source_format)
     warmup = (
         source_kind == "File"
         and not flatten
@@ -895,11 +1204,16 @@ def run_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: Pat
             py=py or False,
         )
 
-    write_ingest_yml("File" if source_kind == "Stdin" else source_kind)
     if sink == "skipprlake":
         start_ddb()
     if sink == "postgres":
         start_postgres("skippr-perf-pg", PG_APPEND_PORT, "skippr_sink", [])
+    if sink == "clickhouse":
+        start_clickhouse()
+    if sink == "kafka":
+        extra_source["kafka_brokers"] = start_kafka()
+        extra_source["kafka_topic"] = KAFKA_SINK_TOPIC
+    write_ingest_yml("File" if source_kind == "Stdin" else source_kind)
     try:
         stage_plugins(config, PIPELINE, manifests)
         env = base_env(config, data_dir, manifests)
@@ -958,6 +1272,16 @@ def run_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: Pat
         ):
             raise PerfError(f"{scenario_id}: exact_arrow_rows {totals}")
         table = PIPELINE
+        ch_count: int | None = None
+        ch_sum: int | None = None
+        kafka_count: int | None = None
+        kafka_sum: int | None = None
+        if sink == "clickhouse" and (asserts.get("bronze_count") or asserts.get("amount_sum")):
+            ch_count, ch_sum = clickhouse_count_sum()
+        if sink == "kafka" and (asserts.get("bronze_count") or asserts.get("amount_sum")):
+            kafka_count, kafka_sum = consume_kafka_json(
+                extra_source["kafka_brokers"], extra_source["kafka_topic"], dest_rows
+            )
         if asserts.get("bronze_count"):
             expect_count = dest_rows
             if sink == "postgres":
@@ -987,6 +1311,12 @@ def run_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: Pat
                 )
                 if int(count) != expect_count:
                     raise PerfError(f"{scenario_id}: parquet count {count} != {expect_count}")
+            elif sink == "clickhouse":
+                if int(ch_count or 0) != expect_count:
+                    raise PerfError(f"{scenario_id}: clickhouse count {ch_count} != {expect_count}")
+            elif sink == "kafka":
+                if int(kafka_count or 0) != expect_count:
+                    raise PerfError(f"{scenario_id}: kafka count {kafka_count} != {expect_count}")
             else:
                 count = duckdb_scan(warehouse, table, "SELECT count(*) FROM iceberg_scan('{scan}')")
                 if int(count) != expect_count:
@@ -997,6 +1327,10 @@ def run_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: Pat
                     output,
                     "SELECT coalesce(sum(amount),0) FROM read_parquet('{glob}', union_by_name=true)",
                 )
+            elif sink == "clickhouse":
+                summed = str(ch_sum or 0)
+            elif sink == "kafka":
+                summed = str(kafka_sum or 0)
             else:
                 summed = duckdb_scan(
                     warehouse, table, "SELECT coalesce(sum(amount),0) FROM iceberg_scan('{scan}')"
@@ -1004,7 +1338,7 @@ def run_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: Pat
             expect = expected_dest_amount_sum(scenario, rows, warmup)
             if int(float(summed)) != expect:
                 raise PerfError(f"{scenario_id}: amount sum {summed} != {expect}")
-        if sink != "postgres":
+        if sink not in {"postgres", "clickhouse", "kafka"}:
             assert_dest_columns(scenario_id, scenario, warehouse, output)
         if asserts.get("leftover_seg_count") is not None:
             segs = leftover_segs(data_dir)
@@ -1015,9 +1349,11 @@ def run_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: Pat
         if sink == "skipprlake":
             stop_ddb()
         if sink == "postgres":
-            docker = shutil.which("docker")
-            if docker:
-                subprocess.run([docker, "rm", "-f", "skippr-perf-pg"], check=False)
+            stop_postgres("skippr-perf-pg")
+        if sink == "clickhouse":
+            stop_clickhouse()
+        if sink == "kafka":
+            stop_kafka()
 
 
 def write_migration_sql(config: Path, alter: str, table: str = "perf_cell.perf_cell") -> Path:
@@ -1386,21 +1722,45 @@ def run_wrap_existing(scenario_id: str, scenario: dict[str, Any], work: Path) ->
     return report_payload(scenario_id, 0, wall_ms, events, logs, work)
 
 
+def assert_iceberg_count_sum(
+    scenario_id: str,
+    scenario: dict[str, Any],
+    warehouse: Path,
+    table: str,
+    rows: int,
+) -> None:
+    asserts = scenario.get("asserts") or {}
+    if asserts.get("bronze_count"):
+        count = duckdb_scan(warehouse, table, "SELECT count(*) FROM iceberg_scan('{scan}')")
+        if int(count) != rows:
+            raise PerfError(f"{scenario_id}: bronze count {count} != {rows}")
+    if asserts.get("amount_sum"):
+        summed = duckdb_scan(
+            warehouse, table, "SELECT coalesce(sum(amount),0) FROM iceberg_scan('{scan}')"
+        )
+        expect = expected_amount_sum(rows)
+        if int(float(summed)) != expect:
+            raise PerfError(f"{scenario_id}: amount sum {summed} != {expect}")
+
+
 def run_s3_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: Path, profile: str) -> dict[str, Any]:
     import boto3
     from botocore.config import Config as BotoConfig
 
     rows = row_count(scenario, scale)
+    sink = str(scenario.get("sink") or "skipprlake")
+    source_format = str(scenario.get("source_format") or "json")
+    ext = fixture_ext(source_format)
     warehouse = work / "warehouse"
     data_dir = work / "data"
     manifests = work / "manifests"
     warehouse.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
-    payload = work / "events.json"
-    write_ndjson(payload, "exact_arrow", rows)
+    payload = work / f"events.{ext}"
+    write_records(payload, str(scenario.get("fixture", "exact_arrow")), rows, fmt=source_format)
     account = os.environ["R2_ACCOUNT_ID"]
     endpoint = f"https://{account}.r2.cloudflarestorage.com"
-    prefix = f"perf-ingest/{os.environ.get('GITHUB_RUN_ID', 'local')}/"
+    prefix = f"perf-ingest/{os.environ.get('GITHUB_RUN_ID', 'local')}/{scenario_id}/"
     client = boto3.client(
         "s3",
         endpoint_url=endpoint,
@@ -1409,22 +1769,24 @@ def run_s3_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: 
         region_name="auto",
         config=BotoConfig(signature_version="s3v4"),
     )
-    key = prefix + "events.json"
+    key = prefix + f"events.{ext}"
     client.put_object(Bucket="skippr-e2e-sample-data", Key=key, Body=payload.read_bytes())
-    start_ddb()
+    if sink == "skipprlake":
+        start_ddb()
     config = work / "skippr.yml"
     write_skippr_yml(
         config,
         kind="ingest",
         source_kind="S3",
         source_path="",
-        sink="skipprlake",
+        sink=sink,
         warehouse=warehouse,
         flatten=False,
         extra_source={
             "s3_bucket": "skippr-e2e-sample-data",
             "s3_prefix": prefix,
             "endpoint_url": endpoint,
+            "source_format": source_format,
         },
     )
     try:
@@ -1436,9 +1798,10 @@ def run_s3_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: 
                 "AWS_SECRET_ACCESS_KEY": os.environ["R2_SECRET_ACCESS_KEY"],
                 "AWS_DEFAULT_REGION": "auto",
                 "AWS_EC2_METADATA_DISABLED": "true",
-                "AWS_ENDPOINT_URL_DYNAMODB": f"http://127.0.0.1:{DDB_PORT}",
             }
         )
+        if sink == "skipprlake":
+            env.update(ddb_local_env(DDB_PORT, "skippr-perf"))
         skipprd = skipprd_bin()
         started = time.perf_counter()
         logs = run_skipprd(
@@ -1458,13 +1821,83 @@ def run_s3_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: 
         logs += measured
         wall_ms = int((time.perf_counter() - started) * 1000)
         events = assert_scenario_perf(measured, scenario)
-        count = duckdb_scan(warehouse, PIPELINE, "SELECT count(*) FROM iceberg_scan('{scan}')")
-        if int(count) != rows:
-            raise PerfError(f"{scenario_id}: s3 ingest count {count} != {rows}")
+        assert_iceberg_count_sum(scenario_id, scenario, warehouse, PIPELINE, rows)
         return report_payload(scenario_id, rows, wall_ms, events, logs, work)
     finally:
-        stop_ddb()
+        if sink == "skipprlake":
+            stop_ddb()
         client.delete_object(Bucket="skippr-e2e-sample-data", Key=key)
+
+
+def run_kafka_ingest(
+    scenario_id: str, scenario: dict[str, Any], scale: str, work: Path, profile: str
+) -> dict[str, Any]:
+    rows = row_count(scenario, scale)
+    sink = str(scenario.get("sink") or "duckdb")
+    source_format = str(scenario.get("source_format") or "json")
+    warehouse = work / "warehouse"
+    data_dir = work / "data"
+    manifests = work / "manifests"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    brokers = start_kafka()
+    if sink == "skipprlake":
+        start_ddb()
+    try:
+        produce_kafka(brokers, KAFKA_TOPIC, source_format, rows)
+        time.sleep(2)
+        config = work / "skippr.yml"
+        run_id = os.environ.get("GITHUB_RUN_ID", "local")
+
+        def write_kafka_yml(group_id: str) -> None:
+            write_skippr_yml(
+                config,
+                kind="ingest",
+                source_kind="Kafka",
+                source_path="",
+                sink=sink,
+                warehouse=warehouse,
+                flatten=False,
+                extra_source={
+                    "brokers": brokers,
+                    "topic": KAFKA_TOPIC,
+                    "group_id": group_id,
+                    "source_format": source_format,
+                    "idle_timeout_seconds": "15",
+                },
+            )
+
+        write_kafka_yml(f"{scenario_id}-{run_id}-discover")
+        stage_plugins(config, PIPELINE, manifests)
+        env = base_env(config, data_dir, manifests)
+        if sink == "skipprlake":
+            env.update(ddb_local_env(DDB_PORT, "skippr-perf"))
+        skipprd = skipprd_bin()
+        started = time.perf_counter()
+        logs = run_skipprd(
+            skipprd,
+            ["--config", str(config), "discover", "--pipeline", PIPELINE],
+            env=env,
+            work=work,
+            profile="none",
+        )
+        write_kafka_yml(f"{scenario_id}-{run_id}-sync")
+        measured = run_skipprd(
+            skipprd,
+            ["--config", str(config), "sync", "--pipeline", PIPELINE, "--once"],
+            env=env,
+            work=work,
+            profile=profile,
+        )
+        logs += measured
+        wall_ms = int((time.perf_counter() - started) * 1000)
+        events = assert_scenario_perf(measured, scenario)
+        assert_iceberg_count_sum(scenario_id, scenario, warehouse, KAFKA_TABLE, rows)
+        return report_payload(scenario_id, rows, wall_ms, events, logs, work)
+    finally:
+        if sink == "skipprlake":
+            stop_ddb()
+        stop_kafka()
 
 
 def run_duckdb_ingest(
@@ -1551,6 +1984,90 @@ def report_payload(
     return payload
 
 
+def run_pg_snapshot_ingest(
+    scenario_id: str, scenario: dict[str, Any], scale: str, work: Path, profile: str
+) -> dict[str, Any]:
+    rows = row_count(scenario, scale)
+    warehouse = work / "warehouse"
+    data_dir = work / "data"
+    manifests = work / "manifests"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    sink = str(scenario["sink"])
+    extra_source: dict[str, str] = {
+        "port": str(PG_SNAPSHOT_PORT),
+        "database": "skippr_src",
+    }
+    config = work / "skippr.yml"
+    start_postgres(PG_SNAPSHOT_CONTAINER, PG_SNAPSHOT_PORT, "skippr_src", [])
+    load_postgres_events(PG_SNAPSHOT_CONTAINER, "skippr_src", rows)
+    if sink == "skipprlake":
+        start_ddb()
+    if sink == "clickhouse":
+        start_clickhouse()
+    write_skippr_yml(
+        config,
+        kind="ingest",
+        source_kind="Postgres",
+        source_path="",
+        sink=sink,
+        warehouse=warehouse,
+        flatten=False,
+        extra_source=extra_source,
+    )
+    try:
+        stage_plugins(config, PIPELINE, manifests)
+        env = base_env(config, data_dir, manifests)
+        if sink == "skipprlake":
+            env.update(ddb_local_env(DDB_PORT, "skippr-perf"))
+        skipprd = skipprd_bin()
+        started = time.perf_counter()
+        logs = run_skipprd(
+            skipprd,
+            ["--config", str(config), "discover", "--pipeline", PIPELINE],
+            env=env,
+            work=work,
+            profile="none",
+        )
+        measured = run_skipprd(
+            skipprd,
+            ["--config", str(config), "sync", "--pipeline", PIPELINE, "--once"],
+            env=env,
+            work=work,
+            profile=profile,
+        )
+        logs += measured
+        wall_ms = int((time.perf_counter() - started) * 1000)
+        events = assert_scenario_perf(measured, scenario)
+        asserts = scenario.get("asserts") or {}
+        if sink == "clickhouse":
+            ch_count, ch_sum = clickhouse_count_sum()
+            if asserts.get("bronze_count") and int(ch_count) != rows:
+                raise PerfError(f"{scenario_id}: clickhouse count {ch_count} != {rows}")
+            if asserts.get("amount_sum") and int(ch_sum) != expected_amount_sum(rows):
+                raise PerfError(f"{scenario_id}: clickhouse amount sum {ch_sum}")
+        else:
+            table = bronze_scan_table(warehouse)
+            if asserts.get("bronze_count"):
+                count = duckdb_scan(warehouse, table, "SELECT count(*) FROM iceberg_scan('{scan}')")
+                if int(count) != rows:
+                    raise PerfError(f"{scenario_id}: bronze count {count} != {rows}")
+            if asserts.get("amount_sum"):
+                summed = duckdb_scan(
+                    warehouse, table, "SELECT coalesce(sum(amount),0) FROM iceberg_scan('{scan}')"
+                )
+                expect = expected_amount_sum(rows)
+                if int(float(summed)) != expect:
+                    raise PerfError(f"{scenario_id}: amount sum {summed} != {expect}")
+        return report_payload(scenario_id, rows, wall_ms, events, logs, work)
+    finally:
+        stop_postgres(PG_SNAPSHOT_CONTAINER)
+        if sink == "skipprlake":
+            stop_ddb()
+        if sink == "clickhouse":
+            stop_clickhouse()
+
+
 def run_scenario(scenario_id: str, scale: str, work: Path, profile: str) -> dict[str, Any]:
     catalog = load_catalog()
     scenario = catalog["scenarios"][scenario_id]
@@ -1581,8 +2098,12 @@ def run_scenario(scenario_id: str, scale: str, work: Path, profile: str) -> dict
         return run_copy_socket(scenario_id, scenario, scale, work, profile)
     if kind == "wrap_existing":
         return run_wrap_existing(scenario_id, scenario, work)
-    if kind == "ingest_s3_skipprlake":
+    if kind == "ingest_s3":
         return run_s3_ingest(scenario_id, scenario, scale, work, profile)
+    if kind == "ingest_kafka":
+        return run_kafka_ingest(scenario_id, scenario, scale, work, profile)
+    if kind == "ingest_pg_snapshot":
+        return run_pg_snapshot_ingest(scenario_id, scenario, scale, work, profile)
     if kind == "duckdb_ingest":
         return run_duckdb_ingest(scenario_id, scenario, scale, work)
     if kind == "query_after_ingest":

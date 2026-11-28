@@ -227,6 +227,10 @@ fn pin_runtime_sink_env(key: &str, value: &str) {
             skipprd::metrics::counters::RUNTIME_SINK_PROCESS_CAP_PIN
                 .store(parsed, Ordering::SeqCst);
         }
+        "RUNTIME_SINK_SESSION_BUDGET" => {
+            skipprd::metrics::counters::RUNTIME_SINK_SESSION_BUDGET_PIN
+                .store(parsed, Ordering::SeqCst);
+        }
         _ => {}
     }
 }
@@ -239,6 +243,9 @@ fn unpin_runtime_sink_env(key: &str) {
         }
         "RUNTIME_SINK_CONNECTION_POOL_SIZE" => {
             skipprd::metrics::counters::RUNTIME_SINK_PROCESS_CAP_PIN.store(0, Ordering::SeqCst);
+        }
+        "RUNTIME_SINK_SESSION_BUDGET" => {
+            skipprd::metrics::counters::RUNTIME_SINK_SESSION_BUDGET_PIN.store(0, Ordering::SeqCst);
         }
         _ => {}
     }
@@ -698,7 +705,6 @@ async fn two_sink_sessions_interleave_on_one_runtime_child() {
     let _pool_size = RuntimeEnvGuard::set("RUNTIME_SINK_CONNECTION_POOL_SIZE", "1");
     let _sessions = RuntimeEnvGuard::set("RUNTIME_SINK_SESSIONS_PER_CHILD", "2");
     let _budget = RuntimeEnvGuard::set("RUNTIME_SINK_SESSION_BUDGET", "2");
-    let _chunks = RuntimeEnvGuard::set("RUNTIME_SINK_PAYLOAD_CHUNK_BYTES", "64");
     let temp = tempdir().unwrap();
     let marker_path = temp.path().join("multiplex-interleave.json");
     let sink = multiplex_test_sink(
@@ -1010,7 +1016,6 @@ async fn runtime_connection_death_fails_all_pending_sessions() {
     let _pool_size = RuntimeEnvGuard::set("RUNTIME_SINK_CONNECTION_POOL_SIZE", "1");
     let _sessions = RuntimeEnvGuard::set("RUNTIME_SINK_SESSIONS_PER_CHILD", "2");
     let _budget = RuntimeEnvGuard::set("RUNTIME_SINK_SESSION_BUDGET", "2");
-    let _chunks = RuntimeEnvGuard::set("RUNTIME_SINK_PAYLOAD_CHUNK_BYTES", "64");
     let temp = tempdir().unwrap();
     let marker_path = temp.path().join("multiplex-death.json");
     let sink = multiplex_test_sink(

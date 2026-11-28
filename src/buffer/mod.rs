@@ -412,6 +412,8 @@ mod event_time_bucket_tests {
             BufferChunker::event_time_bucket(&Config::new(), 1645296045),
             1640995200
         );
+        std::env::remove_var("TRANSFORM_BATCH_TIME_UNIT");
+        Config::reset_envcache();
     }
 
     #[test]
@@ -422,6 +424,8 @@ mod event_time_bucket_tests {
             BufferChunker::event_time_bucket(&Config::new(), 1645296045),
             1643673600
         );
+        std::env::remove_var("TRANSFORM_BATCH_TIME_UNIT");
+        Config::reset_envcache();
     }
 
     #[test]
@@ -432,6 +436,8 @@ mod event_time_bucket_tests {
             BufferChunker::event_time_bucket(&Config::new(), 1645296045),
             1645228800
         );
+        std::env::remove_var("TRANSFORM_BATCH_TIME_UNIT");
+        Config::reset_envcache();
     }
 
     #[test]
@@ -442,6 +448,8 @@ mod event_time_bucket_tests {
             BufferChunker::event_time_bucket(&Config::new(), 1645296045),
             1645293600
         );
+        std::env::remove_var("TRANSFORM_BATCH_TIME_UNIT");
+        Config::reset_envcache();
     }
 
     #[test]
@@ -452,6 +460,8 @@ mod event_time_bucket_tests {
             BufferChunker::event_time_bucket(&Config::new(), 1645296045),
             1645296000
         );
+        std::env::remove_var("TRANSFORM_BATCH_TIME_UNIT");
+        Config::reset_envcache();
     }
 
     #[test]
@@ -462,6 +472,8 @@ mod event_time_bucket_tests {
             BufferChunker::event_time_bucket(&Config::new(), 1645296045),
             0
         );
+        std::env::remove_var("TRANSFORM_BATCH_TIME_UNIT");
+        Config::reset_envcache();
     }
 }
 

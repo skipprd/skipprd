@@ -7,6 +7,8 @@ pub mod sdk;
 pub mod sink_compat;
 pub mod sink_idempotency;
 pub mod sink_runtime_entry;
+pub mod snapshot;
+pub mod snapshot_builder;
 pub mod source_compat;
 pub mod source_sync;
 pub mod wire;

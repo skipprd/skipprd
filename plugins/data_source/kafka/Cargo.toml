@@ -9,15 +9,19 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait.workspace = true
+arrow.workspace = true
 datafusion.workspace = true
 clap.workspace = true
 tokio.workspace = true
 skippr-runtime-sdk.workspace = true
+skippr-cdc.workspace = true
+hex.workspace = true
 
 futures = "0.3.25"
 # Keep the Tokio integration while forcing a consistent static zlib setup for
 # librdkafka across platforms, including Windows/MSVC release builds.
 rdkafka = { version = "0.36", default-features = false, features = ["cmake-build", "libz-static", "tokio"] }
+apache-avro = "0.16"
 serde.workspace = true
 serde_derive = "1.0.105"
 serde_json = "1.0.85"

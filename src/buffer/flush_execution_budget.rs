@@ -48,7 +48,9 @@ impl FlushExecutionBudget {
         let scheduler_limit = snapshot.scheduler_jobs.max(1);
         let decode_limit = snapshot.decode_jobs.max(1);
         let sink_limit = if OutputFormat::is_native_set(capability.supported_formats) {
-            snapshot.sink_sessions.max(1)
+            snapshot
+                .sink_sessions
+                .max(crate::ingest::tuner::SINK_SESSIONS_MIN)
         } else {
             scheduler_limit
         };
@@ -161,6 +163,15 @@ mod tests {
     }
 
     #[test]
+    fn native_sink_sessions_floor_is_two() {
+        use crate::ingest::tuner::SINK_SESSIONS_MIN;
+        use crate::plugins::cdc::sink_capabilities;
+        let budget =
+            FlushExecutionBudget::from_snapshot(snapshot(7, 5, 1), &sink_capabilities::POSTGRES);
+        assert_eq!(budget.sink_limit(), SINK_SESSIONS_MIN);
+    }
+
+    #[test]
     fn native_snapshot_keeps_sink_sessions_and_decode_jobs() {
         use crate::plugins::cdc::sink_capabilities;
         let budget =
@@ -183,6 +194,7 @@ mod tests {
             &sink_capabilities::SFTP,
             &sink_capabilities::ATHENA,
             &sink_capabilities::AMQP,
+            &sink_capabilities::KAFKA,
             &sink_capabilities::STDOUT,
         ] {
             let budget = FlushExecutionBudget::from_snapshot(snapshot, capability);

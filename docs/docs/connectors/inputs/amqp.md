@@ -101,7 +101,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 | `prefetch_count` | integer | `10` | Maximum unacknowledged messages the broker sends to Skipprd at once. |
 | `mode` | string | `stream` | `stream` keeps consuming until Skipprd stops. `batch` stops after `idle_timeout_seconds` with no new message, which suits scheduled jobs that drain a queue. |
 | `idle_timeout_seconds` | integer | `5` | In `batch` mode, seconds without a message before the source finishes. |
-| `format` | string | `json` | How each message body is parsed: `json`, `csv`, or `xml`. |
+| `format` | string | `json` | How each message body is parsed: `json`, `csv`, `xml`, or `avro`. |
 | `batch_size_bytes` | integer | — | Not used by this connector. Each message is written individually; tune landing batches with the pipeline [buffer thresholds](/configuration/buffering). |
 | `batch_size_seconds` | integer | — | Not used by this connector. |
 
@@ -113,7 +113,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 
 ## What gets synced
 
-**Records.** Skipprd reads the message body and ignores message properties and headers. With the default `format: json`, a JSON object becomes one record, a JSON array becomes one record per element, and newline-delimited JSON becomes one record per line. With `format: csv`, include the header row in every message.
+**Records.** Skipprd reads the message body and ignores message properties and headers. With the default `format: json`, a JSON object becomes one record, a JSON array becomes one record per element, and newline-delimited JSON becomes one record per line. With `format: csv`, include the header row in every message. JSON, CSV, and XML must be UTF-8. With `format: avro`, the body is an Avro Object Container File.
 
 **Namespace.** All records land in the namespace `amqp.<queue>`, for example `amqp.skippr.orders`.
 

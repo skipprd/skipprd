@@ -5,6 +5,10 @@ config_enum!(PyDataSourceAdRollAdsStreamProfile, "DataSourceAdRollAdsStreamProfi
     Standard = "STANDARD" => "standard",
     Full = "FULL" => "full",
 });
+config_enum!(PyDataSourceAmqpStreamConsumerMode, "DataSourceAmqpStreamConsumerMode", {
+    Stream = "STREAM" => "stream",
+    Batch = "BATCH" => "batch",
+});
 config_enum!(PyDataSourceAppleSearchAdsStreamProfile, "DataSourceAppleSearchAdsStreamProfile", {
     Minimal = "MINIMAL" => "minimal",
     Standard = "STANDARD" => "standard",
@@ -62,10 +66,26 @@ config_enum!(PyDataSourceHubspotCrmOnViolation, "DataSourceHubspotCrmOnViolation
     Drop = "DROP" => "drop",
     Deadletter = "DEADLETTER" => "deadletter",
 });
+config_enum!(PyDataSourceKafkaStreamConsumerMode, "DataSourceKafkaStreamConsumerMode", {
+    Stream = "STREAM" => "stream",
+    Batch = "BATCH" => "batch",
+});
+config_enum!(PyDataSourceKafkaKafkaSourceFormat, "DataSourceKafkaKafkaSourceFormat", {
+    Json = "JSON" => "json",
+    Avro = "AVRO" => "avro",
+    DebeziumJson = "DEBEZIUMJSON" => "debezium_json",
+    DebeziumAvro = "DEBEZIUMAVRO" => "debezium_avro",
+    Csv = "CSV" => "csv",
+    Xml = "XML" => "xml",
+});
 config_enum!(PyDataSourceKafkaSourceCdcMode, "DataSourceKafkaSourceCdcMode", {
     Snapshot = "SNAPSHOT" => "snapshot",
     SnapshotThenCdc = "SNAPSHOTTHENCDC" => "snapshot_then_cdc",
     CdcOnly = "CDCONLY" => "cdc_only",
+});
+config_enum!(PyDataSourceKinesisStreamConsumerMode, "DataSourceKinesisStreamConsumerMode", {
+    Stream = "STREAM" => "stream",
+    Batch = "BATCH" => "batch",
 });
 config_enum!(PyDataSourceLinkedInAdsStreamProfile, "DataSourceLinkedInAdsStreamProfile", {
     Minimal = "MINIMAL" => "minimal",
@@ -86,6 +106,10 @@ config_enum!(PyDataSourceMongodbSourceCdcMode, "DataSourceMongodbSourceCdcMode",
     Snapshot = "SNAPSHOT" => "snapshot",
     SnapshotThenCdc = "SNAPSHOTTHENCDC" => "snapshot_then_cdc",
     CdcOnly = "CDCONLY" => "cdc_only",
+});
+config_enum!(PyDataSourceMqttStreamConsumerMode, "DataSourceMqttStreamConsumerMode", {
+    Stream = "STREAM" => "stream",
+    Batch = "BATCH" => "batch",
 });
 config_enum!(PyDataSourceMysqlSourceCdcMode, "DataSourceMysqlSourceCdcMode", {
     Snapshot = "SNAPSHOT" => "snapshot",
@@ -124,6 +148,14 @@ config_enum!(PyDataSourceShopifyAdminStreamProfile, "DataSourceShopifyAdminStrea
     Minimal = "MINIMAL" => "minimal",
     ConsoleDefault = "CONSOLEDEFAULT" => "console_default",
     Full = "FULL" => "full",
+});
+config_enum!(PyDataSourceSqsStreamConsumerMode, "DataSourceSqsStreamConsumerMode", {
+    Stream = "STREAM" => "stream",
+    Batch = "BATCH" => "batch",
+});
+config_enum!(PyDataSourceStdinStreamConsumerMode, "DataSourceStdinStreamConsumerMode", {
+    Stream = "STREAM" => "stream",
+    Batch = "BATCH" => "batch",
 });
 config_enum!(PyDataSourceStripeStreamProfile, "DataSourceStripeStreamProfile", {
     Minimal = "MINIMAL" => "minimal",
@@ -167,6 +199,10 @@ config_enum!(PyDataSourceSumUpOnViolation, "DataSourceSumUpOnViolation", {
     Drop = "DROP" => "drop",
     Deadletter = "DEADLETTER" => "deadletter",
 });
+config_enum!(PyDataSourceWebsocketStreamConsumerMode, "DataSourceWebsocketStreamConsumerMode", {
+    Stream = "STREAM" => "stream",
+    Batch = "BATCH" => "batch",
+});
 config_enum!(PyDataSourceXAdsStreamProfile, "DataSourceXAdsStreamProfile", {
     Minimal = "MINIMAL" => "minimal",
     Standard = "STANDARD" => "standard",
@@ -189,6 +225,12 @@ config_enum!(PyDataSourceXeroAccountingPrivacyProfile, "DataSourceXeroAccounting
 config_enum!(PyDataSourceXeroAccountingOnViolation, "DataSourceXeroAccountingOnViolation", {
     Drop = "DROP" => "drop",
     Deadletter = "DEADLETTER" => "deadletter",
+});
+config_enum!(PyDataSinkKafkaKafkaSinkFormat, "DataSinkKafkaKafkaSinkFormat", {
+    Json = "JSON" => "json",
+    Avro = "AVRO" => "avro",
+    DebeziumJson = "DEBEZIUMJSON" => "debezium_json",
+    DebeziumAvro = "DEBEZIUMAVRO" => "debezium_avro",
 });
 config_enum!(PyPipelineType, "PipelineType", {
     Ingest = "INGEST" => "ingest",
@@ -1715,7 +1757,7 @@ pub struct PyDataSourceAmqp {
     #[doc = "YAML key `mode`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
+    pub mode: Option<PyDataSourceAmqpStreamConsumerMode>,
     #[doc = "YAML key `idle_timeout_seconds`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1746,7 +1788,7 @@ impl PyDataSourceAmqp {
         routing_key: Option<String>,
         consumer_tag: Option<String>,
         prefetch_count: Option<u16>,
-        mode: Option<String>,
+        mode: Option<PyDataSourceAmqpStreamConsumerMode>,
         idle_timeout_seconds: Option<u64>,
         format: Option<String>,
         batch_size_bytes: Option<i64>,
@@ -3064,7 +3106,7 @@ pub struct PyDataSourceKafka {
     #[doc = "YAML key `mode`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
+    pub mode: Option<PyDataSourceKafkaStreamConsumerMode>,
     #[doc = "YAML key `idle_timeout_seconds`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3072,7 +3114,7 @@ pub struct PyDataSourceKafka {
     #[doc = "YAML key `format`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub format: Option<String>,
+    pub format: Option<PyDataSourceKafkaKafkaSourceFormat>,
     #[doc = "YAML key `batch_size_bytes`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3085,17 +3127,13 @@ pub struct PyDataSourceKafka {
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cdc_mode: Option<PyDataSourceKafkaSourceCdcMode>,
-    #[doc = "YAML key `debezium_format`."]
-    #[pyo3(get, set)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub debezium_format: Option<bool>,
 }
 
 #[pymethods]
 impl PyDataSourceKafka {
     #[new]
-    #[doc = "Args:\n    brokers: YAML key `brokers`.\n    topic: YAML key `topic`.\n    group_id: YAML key `group_id`.\n    auto_offset_reset: YAML key `auto_offset_reset`.\n    security_protocol: YAML key `security_protocol`.\n    sasl_mechanism: YAML key `sasl_mechanism`.\n    sasl_username: YAML key `sasl_username`.\n    sasl_password: YAML key `sasl_password`.\n    mode: YAML key `mode`.\n    idle_timeout_seconds: YAML key `idle_timeout_seconds`.\n    format: YAML key `format`.\n    batch_size_bytes: YAML key `batch_size_bytes`.\n    batch_size_seconds: YAML key `batch_size_seconds`.\n    cdc_mode: YAML key `cdc_mode`.\n    debezium_format: YAML key `debezium_format`."]
-    #[pyo3(signature = (*, brokers, topic, group_id = None, auto_offset_reset = None, security_protocol = None, sasl_mechanism = None, sasl_username = None, sasl_password = None, mode = None, idle_timeout_seconds = None, format = None, batch_size_bytes = None, batch_size_seconds = None, cdc_mode = None, debezium_format = None))]
+    #[doc = "Args:\n    brokers: YAML key `brokers`.\n    topic: YAML key `topic`.\n    group_id: YAML key `group_id`.\n    auto_offset_reset: YAML key `auto_offset_reset`.\n    security_protocol: YAML key `security_protocol`.\n    sasl_mechanism: YAML key `sasl_mechanism`.\n    sasl_username: YAML key `sasl_username`.\n    sasl_password: YAML key `sasl_password`.\n    mode: YAML key `mode`.\n    idle_timeout_seconds: YAML key `idle_timeout_seconds`.\n    format: YAML key `format`.\n    batch_size_bytes: YAML key `batch_size_bytes`.\n    batch_size_seconds: YAML key `batch_size_seconds`.\n    cdc_mode: YAML key `cdc_mode`."]
+    #[pyo3(signature = (*, brokers, topic, group_id = None, auto_offset_reset = None, security_protocol = None, sasl_mechanism = None, sasl_username = None, sasl_password = None, mode = None, idle_timeout_seconds = None, format = None, batch_size_bytes = None, batch_size_seconds = None, cdc_mode = None))]
     fn new(
         brokers: String,
         topic: String,
@@ -3105,13 +3143,12 @@ impl PyDataSourceKafka {
         sasl_mechanism: Option<String>,
         sasl_username: Option<String>,
         sasl_password: Option<PyEnvRef>,
-        mode: Option<String>,
+        mode: Option<PyDataSourceKafkaStreamConsumerMode>,
         idle_timeout_seconds: Option<u64>,
-        format: Option<String>,
+        format: Option<PyDataSourceKafkaKafkaSourceFormat>,
         batch_size_bytes: Option<i64>,
         batch_size_seconds: Option<i64>,
         cdc_mode: Option<PyDataSourceKafkaSourceCdcMode>,
-        debezium_format: Option<bool>,
     ) -> Self {
         Self {
             brokers,
@@ -3128,7 +3165,6 @@ impl PyDataSourceKafka {
             batch_size_bytes,
             batch_size_seconds,
             cdc_mode,
-            debezium_format,
         }
     }
 
@@ -3154,7 +3190,7 @@ pub struct PyDataSourceKinesis {
     #[doc = "YAML key `mode`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
+    pub mode: Option<PyDataSourceKinesisStreamConsumerMode>,
     #[doc = "YAML key `format`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3178,7 +3214,7 @@ impl PyDataSourceKinesis {
         stream_name: String,
         region: Option<String>,
         endpoint_url: Option<String>,
-        mode: Option<String>,
+        mode: Option<PyDataSourceKinesisStreamConsumerMode>,
         format: Option<String>,
         batch_size_bytes: Option<i64>,
         batch_size_seconds: Option<i64>,
@@ -3680,7 +3716,7 @@ pub struct PyDataSourceMqtt {
     #[doc = "YAML key `mode`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
+    pub mode: Option<PyDataSourceMqttStreamConsumerMode>,
     #[doc = "YAML key `idle_timeout_seconds`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3712,7 +3748,7 @@ impl PyDataSourceMqtt {
         qos: Option<u8>,
         username: Option<String>,
         password: Option<PyEnvRef>,
-        mode: Option<String>,
+        mode: Option<PyDataSourceMqttStreamConsumerMode>,
         idle_timeout_seconds: Option<u64>,
         format: Option<String>,
         batch_size_bytes: Option<i64>,
@@ -3811,6 +3847,10 @@ pub struct PyDataSourceMysql {
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tables: Option<Vec<String>>,
+    #[doc = "YAML key `batch_size_rows`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_size_rows: Option<usize>,
     #[doc = "YAML key `format`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3840,11 +3880,12 @@ pub struct PyDataSourceMysql {
 #[pymethods]
 impl PyDataSourceMysql {
     #[new]
-    #[doc = "Args:\n    connection_string: YAML key `connection_string`.\n    tables: YAML key `tables`.\n    format: YAML key `format`.\n    batch_size_bytes: YAML key `batch_size_bytes`.\n    batch_size_seconds: YAML key `batch_size_seconds`.\n    cdc_mode: YAML key `cdc_mode`.\n    server_id: YAML key `server_id`.\n    cdc_idle_timeout_seconds: YAML key `cdc_idle_timeout_seconds`."]
-    #[pyo3(signature = (*, connection_string, tables = None, format = None, batch_size_bytes = None, batch_size_seconds = None, cdc_mode = None, server_id = None, cdc_idle_timeout_seconds = None))]
+    #[doc = "Args:\n    connection_string: YAML key `connection_string`.\n    tables: YAML key `tables`.\n    batch_size_rows: YAML key `batch_size_rows`.\n    format: YAML key `format`.\n    batch_size_bytes: YAML key `batch_size_bytes`.\n    batch_size_seconds: YAML key `batch_size_seconds`.\n    cdc_mode: YAML key `cdc_mode`.\n    server_id: YAML key `server_id`.\n    cdc_idle_timeout_seconds: YAML key `cdc_idle_timeout_seconds`."]
+    #[pyo3(signature = (*, connection_string, tables = None, batch_size_rows = None, format = None, batch_size_bytes = None, batch_size_seconds = None, cdc_mode = None, server_id = None, cdc_idle_timeout_seconds = None))]
     fn new(
         connection_string: PyEnvRef,
         tables: Option<Vec<String>>,
+        batch_size_rows: Option<usize>,
         format: Option<String>,
         batch_size_bytes: Option<i64>,
         batch_size_seconds: Option<i64>,
@@ -3855,6 +3896,7 @@ impl PyDataSourceMysql {
         Self {
             connection_string,
             tables,
+            batch_size_rows,
             format,
             batch_size_bytes,
             batch_size_seconds,
@@ -4079,6 +4121,10 @@ pub struct PyDataSourceRedshift {
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    #[doc = "YAML key `batch_size_rows`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_size_rows: Option<usize>,
     #[doc = "YAML key `region`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4100,8 +4146,8 @@ pub struct PyDataSourceRedshift {
 #[pymethods]
 impl PyDataSourceRedshift {
     #[new]
-    #[doc = "Args:\n    database: YAML key `database`.\n    cluster_identifier: YAML key `cluster_identifier`.\n    workgroup_name: YAML key `workgroup_name`.\n    db_user: YAML key `db_user`.\n    tables: YAML key `tables`.\n    query: YAML key `query`.\n    region: YAML key `region`.\n    format: YAML key `format`.\n    batch_size_bytes: YAML key `batch_size_bytes`.\n    batch_size_seconds: YAML key `batch_size_seconds`."]
-    #[pyo3(signature = (*, database, cluster_identifier = None, workgroup_name = None, db_user = None, tables = None, query = None, region = None, format = None, batch_size_bytes = None, batch_size_seconds = None))]
+    #[doc = "Args:\n    database: YAML key `database`.\n    cluster_identifier: YAML key `cluster_identifier`.\n    workgroup_name: YAML key `workgroup_name`.\n    db_user: YAML key `db_user`.\n    tables: YAML key `tables`.\n    query: YAML key `query`.\n    batch_size_rows: YAML key `batch_size_rows`.\n    region: YAML key `region`.\n    format: YAML key `format`.\n    batch_size_bytes: YAML key `batch_size_bytes`.\n    batch_size_seconds: YAML key `batch_size_seconds`."]
+    #[pyo3(signature = (*, database, cluster_identifier = None, workgroup_name = None, db_user = None, tables = None, query = None, batch_size_rows = None, region = None, format = None, batch_size_bytes = None, batch_size_seconds = None))]
     fn new(
         database: String,
         cluster_identifier: Option<String>,
@@ -4109,6 +4155,7 @@ impl PyDataSourceRedshift {
         db_user: Option<String>,
         tables: Option<Vec<String>>,
         query: Option<String>,
+        batch_size_rows: Option<usize>,
         region: Option<String>,
         format: Option<String>,
         batch_size_bytes: Option<i64>,
@@ -4121,6 +4168,7 @@ impl PyDataSourceRedshift {
             db_user,
             tables,
             query,
+            batch_size_rows,
             region,
             format,
             batch_size_bytes,
@@ -4593,7 +4641,7 @@ pub struct PyDataSourceSqs {
     #[doc = "YAML key `mode`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
+    pub mode: Option<PyDataSourceSqsStreamConsumerMode>,
     #[doc = "YAML key `format`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4617,7 +4665,7 @@ impl PyDataSourceSqs {
         queue_url: String,
         region: Option<String>,
         endpoint_url: Option<String>,
-        mode: Option<String>,
+        mode: Option<PyDataSourceSqsStreamConsumerMode>,
         format: Option<String>,
         batch_size_bytes: Option<i64>,
         batch_size_seconds: Option<i64>,
@@ -4689,7 +4737,7 @@ pub struct PyDataSourceStdin {
     #[doc = "YAML key `mode`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
+    pub mode: Option<PyDataSourceStdinStreamConsumerMode>,
     #[doc = "YAML key `format`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4710,7 +4758,7 @@ impl PyDataSourceStdin {
     #[doc = "Args:\n    mode: YAML key `mode`.\n    format: YAML key `format`.\n    batch_size_bytes: YAML key `batch_size_bytes`.\n    batch_size_seconds: YAML key `batch_size_seconds`."]
     #[pyo3(signature = (*, mode = None, format = None, batch_size_bytes = None, batch_size_seconds = None))]
     fn new(
-        mode: Option<String>,
+        mode: Option<PyDataSourceStdinStreamConsumerMode>,
         format: Option<String>,
         batch_size_bytes: Option<i64>,
         batch_size_seconds: Option<i64>,
@@ -4933,7 +4981,7 @@ pub struct PyDataSourceWebsocket {
     #[doc = "YAML key `mode`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
+    pub mode: Option<PyDataSourceWebsocketStreamConsumerMode>,
     #[doc = "YAML key `idle_timeout_seconds`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4961,7 +5009,7 @@ impl PyDataSourceWebsocket {
         url: String,
         headers: Option<BTreeMap<String, String>>,
         ping_interval_seconds: Option<u64>,
-        mode: Option<String>,
+        mode: Option<PyDataSourceWebsocketStreamConsumerMode>,
         idle_timeout_seconds: Option<u64>,
         format: Option<String>,
         batch_size_bytes: Option<i64>,
@@ -5711,6 +5759,80 @@ impl PyDataSinkGcs {
     }
 }
 
+#[pyclass(from_py_object, name = "DataSinkKafka", module = "skippr")]
+#[derive(Clone, Serialize)]
+pub struct PyDataSinkKafka {
+    #[doc = "YAML key `brokers`."]
+    #[pyo3(get, set)]
+    pub brokers: String,
+    #[doc = "YAML key `topic`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[doc = "YAML key `topic_prefix`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_prefix: Option<String>,
+    #[doc = "YAML key `format`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<PyDataSinkKafkaKafkaSinkFormat>,
+    #[doc = "YAML key `schema_registry_url`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_registry_url: Option<String>,
+    #[doc = "YAML key `security_protocol`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_protocol: Option<String>,
+    #[doc = "YAML key `sasl_mechanism`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sasl_mechanism: Option<String>,
+    #[doc = "YAML key `sasl_username`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sasl_username: Option<String>,
+    #[doc = "YAML key `sasl_password`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sasl_password: Option<PyEnvRef>,
+}
+
+#[pymethods]
+impl PyDataSinkKafka {
+    #[new]
+    #[doc = "Args:\n    brokers: YAML key `brokers`.\n    topic: YAML key `topic`.\n    topic_prefix: YAML key `topic_prefix`.\n    format: YAML key `format`.\n    schema_registry_url: YAML key `schema_registry_url`.\n    security_protocol: YAML key `security_protocol`.\n    sasl_mechanism: YAML key `sasl_mechanism`.\n    sasl_username: YAML key `sasl_username`.\n    sasl_password: YAML key `sasl_password`."]
+    #[pyo3(signature = (*, brokers, topic = None, topic_prefix = None, format = None, schema_registry_url = None, security_protocol = None, sasl_mechanism = None, sasl_username = None, sasl_password = None))]
+    fn new(
+        brokers: String,
+        topic: Option<String>,
+        topic_prefix: Option<String>,
+        format: Option<PyDataSinkKafkaKafkaSinkFormat>,
+        schema_registry_url: Option<String>,
+        security_protocol: Option<String>,
+        sasl_mechanism: Option<String>,
+        sasl_username: Option<String>,
+        sasl_password: Option<PyEnvRef>,
+    ) -> Self {
+        Self {
+            brokers,
+            topic,
+            topic_prefix,
+            format,
+            schema_registry_url,
+            security_protocol,
+            sasl_mechanism,
+            sasl_username,
+            sasl_password,
+        }
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        config_repr("DataSinkKafka", self)
+    }
+}
+
 #[pyclass(from_py_object, name = "DataSinkMotherduck", module = "skippr")]
 #[derive(Clone, Serialize)]
 pub struct PyDataSinkMotherduck {
@@ -6379,6 +6501,9 @@ pub fn extract_data_sink_config(obj: &Bound<'_, PyAny>) -> PyResult<PluginConfig
     if let Ok(config) = obj.cast::<PyDataSinkGcs>() {
         return plugin_entry("Gcs", &*config.borrow());
     }
+    if let Ok(config) = obj.cast::<PyDataSinkKafka>() {
+        return plugin_entry("Kafka", &*config.borrow());
+    }
     if let Ok(config) = obj.cast::<PyDataSinkMotherduck>() {
         return plugin_entry("Motherduck", &*config.borrow());
     }
@@ -6492,6 +6617,7 @@ pub fn register_generated_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDataSinkDuckdb>()?;
     m.add_class::<PyDataSinkFile>()?;
     m.add_class::<PyDataSinkGcs>()?;
+    m.add_class::<PyDataSinkKafka>()?;
     m.add_class::<PyDataSinkMotherduck>()?;
     m.add_class::<PyDataSinkPostgres>()?;
     m.add_class::<PyDataSinkRedshift>()?;
@@ -6502,6 +6628,7 @@ pub fn register_generated_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDataSinkStdout>()?;
     m.add_class::<PyDataSinkSynapse>()?;
     m.add_class::<PyDataSourceAdRollAdsStreamProfile>()?;
+    m.add_class::<PyDataSourceAmqpStreamConsumerMode>()?;
     m.add_class::<PyDataSourceAppleSearchAdsStreamProfile>()?;
     m.add_class::<PyDataSourceBingWebmasterToolsStreamProfile>()?;
     m.add_class::<PyDataSourceDynamodbSourceCdcMode>()?;
@@ -6514,11 +6641,15 @@ pub fn register_generated_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDataSourceHubspotCrmPrivacyMode>()?;
     m.add_class::<PyDataSourceHubspotCrmPrivacyProfile>()?;
     m.add_class::<PyDataSourceHubspotCrmOnViolation>()?;
+    m.add_class::<PyDataSourceKafkaStreamConsumerMode>()?;
+    m.add_class::<PyDataSourceKafkaKafkaSourceFormat>()?;
     m.add_class::<PyDataSourceKafkaSourceCdcMode>()?;
+    m.add_class::<PyDataSourceKinesisStreamConsumerMode>()?;
     m.add_class::<PyDataSourceLinkedInAdsStreamProfile>()?;
     m.add_class::<PyDataSourceMetaAdsStreamProfile>()?;
     m.add_class::<PyDataSourceMetaInstagramAdsStreamProfile>()?;
     m.add_class::<PyDataSourceMongodbSourceCdcMode>()?;
+    m.add_class::<PyDataSourceMqttStreamConsumerMode>()?;
     m.add_class::<PyDataSourceMysqlSourceCdcMode>()?;
     m.add_class::<PyDataSourceOtlpOtlpSignal>()?;
     m.add_class::<PyDataSourcePostgresSourceCdcMode>()?;
@@ -6527,6 +6658,8 @@ pub fn register_generated_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDataSourceRevolutBusinessPrivacyProfile>()?;
     m.add_class::<PyDataSourceRevolutBusinessOnViolation>()?;
     m.add_class::<PyDataSourceShopifyAdminStreamProfile>()?;
+    m.add_class::<PyDataSourceSqsStreamConsumerMode>()?;
+    m.add_class::<PyDataSourceStdinStreamConsumerMode>()?;
     m.add_class::<PyDataSourceStripeStreamProfile>()?;
     m.add_class::<PyDataSourceStripeWritePolicy>()?;
     m.add_class::<PyDataSourceStripePrivacyMode>()?;
@@ -6536,11 +6669,13 @@ pub fn register_generated_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDataSourceSumUpPrivacyMode>()?;
     m.add_class::<PyDataSourceSumUpPrivacyProfile>()?;
     m.add_class::<PyDataSourceSumUpOnViolation>()?;
+    m.add_class::<PyDataSourceWebsocketStreamConsumerMode>()?;
     m.add_class::<PyDataSourceXAdsStreamProfile>()?;
     m.add_class::<PyDataSourceXeroAccountingStreamProfile>()?;
     m.add_class::<PyDataSourceXeroAccountingPrivacyMode>()?;
     m.add_class::<PyDataSourceXeroAccountingPrivacyProfile>()?;
     m.add_class::<PyDataSourceXeroAccountingOnViolation>()?;
+    m.add_class::<PyDataSinkKafkaKafkaSinkFormat>()?;
     m.add_class::<PyPipelineType>()?;
     m.add_class::<PyBatchTimeUnit>()?;
     m.add(
@@ -6619,6 +6754,7 @@ pub fn register_generated_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
             m.py().get_type::<PyDataSinkDuckdb>().into_any(),
             m.py().get_type::<PyDataSinkFile>().into_any(),
             m.py().get_type::<PyDataSinkGcs>().into_any(),
+            m.py().get_type::<PyDataSinkKafka>().into_any(),
             m.py().get_type::<PyDataSinkMotherduck>().into_any(),
             m.py().get_type::<PyDataSinkPostgres>().into_any(),
             m.py().get_type::<PyDataSinkRedshift>().into_any(),

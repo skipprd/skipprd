@@ -101,6 +101,7 @@ Configure them in `skippr.yml`, Python, or `skipprd connect`. Skipprd downloads 
 | `Sftp` | [SFTP](/connectors/outputs/sftp) |
 | `File` | [Local file](/connectors/outputs/file) |
 | `Amqp` | [AMQP](/connectors/outputs/amqp) |
+| `Kafka` | [Kafka](/connectors/outputs/kafka) |
 | `Stdout` | [Stdout](/connectors/outputs/stdout) |
 
 ## Next steps

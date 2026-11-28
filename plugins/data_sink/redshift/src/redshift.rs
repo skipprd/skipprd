@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
+use aws_sdk_redshiftdata::types::StatusString;
 use aws_sdk_redshiftdata::Client as RedshiftClient;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client as S3Client;
@@ -81,6 +82,12 @@ skippr_runtime_sdk::declare_sink_spec!(
         skippr_runtime_sdk::plugins::alter_ddl::WarehouseDialect::Redshift
     )
 );
+
+fn redshift_statement_id(id: Option<&str>) -> Result<String, std::io::Error> {
+    id.filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| std::io::Error::other("Redshift statement has no id"))
+}
 
 impl DataSinkRedshiftPlugin {
     pub async fn new_with_config(
@@ -198,33 +205,8 @@ impl DataSinkRedshiftPlugin {
             .send()
             .await
             .map_err(|e| std::io::Error::other(format!("Redshift execute: {}", e)))?;
-        let statement_id = result.id().unwrap_or_default().to_string();
-
-        loop {
-            let desc = self
-                .redshift_client
-                .describe_statement()
-                .id(&statement_id)
-                .send()
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-            let status = desc
-                .status()
-                .map(|s| s.as_str().to_string())
-                .unwrap_or_default();
-            match status.as_str() {
-                "FINISHED" => return Ok(statement_id),
-                "FAILED" | "ABORTED" => {
-                    return Err(std::io::Error::other(format!(
-                        "Redshift statement {}: {}",
-                        status,
-                        desc.error().unwrap_or_default()
-                    )));
-                }
-                _ => sleep(Duration::from_secs(1)).await,
-            }
-        }
+        self.wait_statement(redshift_statement_id(result.id())?)
+            .await
     }
 
     async fn execute_transaction(
@@ -252,29 +234,41 @@ impl DataSinkRedshiftPlugin {
             .send()
             .await
             .map_err(|error| std::io::Error::other(format!("Redshift batch execute: {error}")))?;
-        let statement_id = result.id().unwrap_or_default().to_string();
+        self.wait_statement(redshift_statement_id(result.id())?)
+            .await
+    }
 
+    async fn wait_statement(&self, statement_id: String) -> Result<String, std::io::Error> {
         loop {
-            let description = self
+            let desc = self
                 .redshift_client
                 .describe_statement()
                 .id(&statement_id)
                 .send()
                 .await
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            match description.status().map(|status| status.as_str()) {
-                Some("FINISHED") => return Ok(statement_id),
-                Some("FAILED" | "ABORTED") => {
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            match desc.status() {
+                Some(StatusString::Finished) => return Ok(statement_id),
+                Some(StatusString::Failed | StatusString::Aborted) => {
                     return Err(std::io::Error::other(format!(
-                        "Redshift transaction {}: {}",
-                        description
-                            .status()
-                            .map(|status| status.as_str())
-                            .unwrap_or("UNKNOWN"),
-                        description.error().unwrap_or_default()
+                        "Redshift statement {}: {}",
+                        desc.status()
+                            .map(|s| s.as_str().to_string())
+                            .unwrap_or_default(),
+                        desc.error().unwrap_or_default()
                     )));
                 }
-                _ => sleep(Duration::from_secs(1)).await,
+                Some(StatusString::Submitted | StatusString::Picked | StatusString::Started) => {
+                    sleep(Duration::from_secs(1)).await;
+                }
+                Some(other) => {
+                    return Err(std::io::Error::other(format!(
+                        "Redshift statement has unknown status {other:?}"
+                    )));
+                }
+                None => {
+                    return Err(std::io::Error::other("Redshift statement has no status"));
+                }
             }
         }
     }
@@ -401,13 +395,7 @@ impl DataSinkRedshiftPlugin {
             blocker = REDSHIFT_CDC_S3_STAGE_BLOCKER,
             "using bounded Data API staging with guarded overflow"
         );
-        let contract = match ctx.contract.as_ref() {
-            Some(c) if !c.business_key_columns.is_empty() => c,
-            _ => {
-                info!(target: "redshift", "CDC context without contract or business keys; falling back to append");
-                return self.sync_append(stream, &filename).await;
-            }
-        };
+        let contract = ctx.require_contract()?;
 
         let namespace = BufferChunker::decode_file_namespace(&filename);
         let table_name = self.table_name(&namespace);
@@ -746,6 +734,21 @@ mod tests {
         assert_eq!(all_sql.matches("DROP TABLE IF EXISTS").count(), 2);
         assert!(sql.idempotency_key.starts_with("skippr-cdc-"));
         assert!(statements.len() <= 40);
+    }
+
+    #[test]
+    fn statement_poll_is_typed_and_shared() {
+        let prod = include_str!("redshift.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(prod.contains("StatusString::Finished"));
+        assert!(prod.contains("fn redshift_statement_id"));
+        assert!(!prod.contains("unwrap_or_default().to_string()"));
+        assert!(!prod.contains("\"FINISHED\""));
+        assert!(super::redshift_statement_id(None).is_err());
+        assert!(super::redshift_statement_id(Some("")).is_err());
+        assert_eq!(super::redshift_statement_id(Some("abc")).unwrap(), "abc");
     }
 
     #[test]

@@ -5,13 +5,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig, ReplicationEvent};
+use pgwire_replication::{ReplicationClient, ReplicationConfig, ReplicationEvent};
 use serde_derive::{Deserialize, Serialize};
-use tokio_postgres::{NoTls, Row};
-use tracing::{info, warn};
+use tokio_postgres::NoTls;
+use tracing::info;
 
+use crate::arrow_rows::PgArrowBuilder;
 use crate::pgoutput::{self, PgColumn, PgOutputMessage};
+use crate::snapshot;
 use skippr_runtime_sdk::helpers::configuration::{runtime_child_config, Config};
+use skippr_runtime_sdk::helpers::snapshot_chunk::snapshot_batch_rows;
+use skippr_runtime_sdk::helpers::sql_ident::quote_pg_ident;
 use skippr_runtime_sdk::plugins::cdc::{
     before_image, source_capabilities, BeforeImage, MutationKind, PostgresCheckpoint, WalRowMeta,
 };
@@ -19,9 +23,10 @@ use skippr_runtime_sdk::plugins::{
     DataSource, SourceCdcMode, SourceExecutionContract, SourceOnceContract,
 };
 use skippr_runtime_sdk::progress::OffsetKey;
+use skippr_runtime_sdk::snapshot::encode_arrow_ipc;
 use skippr_runtime_sdk::source_compat::{
-    load_checkpoint_payload, store_checkpoint_payload, submit_payload_batches_durable,
-    take_row_count_batch, IngestBatch, SourceSyncContext,
+    load_checkpoint_payload, store_checkpoint_payload, submit_payload_batches_durable, IngestBatch,
+    SourceSyncContext,
 };
 
 #[derive(Debug, Deserialize, SkipprConfig, Serialize, Clone)]
@@ -74,44 +79,6 @@ impl DataSourcePostgresPlugin {
             self.config.password.as_deref().unwrap_or(""),
             self.config.database.as_deref().unwrap_or(""),
         )
-    }
-
-    fn row_to_json(row: &Row) -> String {
-        let mut map = serde_json::Map::new();
-        for (i, col) in row.columns().iter().enumerate() {
-            let val: serde_json::Value = if let Ok(v) = row.try_get::<_, String>(i) {
-                serde_json::Value::String(v)
-            } else if let Ok(v) = row.try_get::<_, i64>(i) {
-                serde_json::Value::Number(v.into())
-            } else if let Ok(v) = row.try_get::<_, i32>(i) {
-                serde_json::Value::Number(v.into())
-            } else if let Ok(v) = row.try_get::<_, f64>(i) {
-                serde_json::json!(v)
-            } else if let Ok(v) = row.try_get::<_, bool>(i) {
-                serde_json::Value::Bool(v)
-            } else if let Ok(v) = row.try_get::<_, Option<String>>(i) {
-                match v {
-                    Some(s) => serde_json::Value::String(s),
-                    None => serde_json::Value::Null,
-                }
-            } else {
-                serde_json::Value::Null
-            };
-            map.insert(col.name().to_string(), val);
-        }
-        serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string())
-    }
-
-    fn tuple_to_json(columns: &[PgColumn], tuple: &[Option<String>]) -> String {
-        let mut map = serde_json::Map::new();
-        for (col, val) in columns.iter().zip(tuple.iter()) {
-            let json_val = match val {
-                Some(s) => serde_json::Value::String(s.clone()),
-                None => serde_json::Value::Null,
-            };
-            map.insert(col.name.clone(), json_val);
-        }
-        serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string())
     }
 
     fn lsn_bytes(lsn: pgwire_replication::Lsn) -> Vec<u8> {
@@ -210,13 +177,32 @@ impl DataSourcePostgresPlugin {
         Ok(())
     }
 
-    fn replica_before(cols: &[PgColumn], tuple: &[Option<String>]) -> BeforeImage {
+    fn tuple_json_bytes(columns: &[PgColumn], tuple: &[Option<String>]) -> io::Result<Vec<u8>> {
+        let mut map = serde_json::Map::new();
+        for (col, val) in columns.iter().zip(tuple.iter()) {
+            map.insert(
+                col.name.clone(),
+                match val {
+                    Some(s) => serde_json::Value::String(s.clone()),
+                    None => serde_json::Value::Null,
+                },
+            );
+        }
+        serde_json::to_vec(&serde_json::Value::Object(map)).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Postgres CDC tuple JSON encode failed: {err}"),
+            )
+        })
+    }
+
+    fn replica_before(cols: &[PgColumn], tuple: &[Option<String>]) -> io::Result<BeforeImage> {
         let owned = Self::replica_key_parts(cols, tuple);
         let parts: Vec<(&[u8], &[u8])> = owned
             .iter()
             .map(|(name, value)| (name.as_slice(), value.as_slice()))
             .collect();
-        before_image(&parts, Self::tuple_to_json(cols, tuple).into_bytes())
+        Ok(before_image(&parts, Self::tuple_json_bytes(cols, tuple)?))
     }
 
     fn update_before(
@@ -228,7 +214,7 @@ impl DataSourcePostgresPlugin {
                 "Postgres CDC UPDATE is missing replica identity old row (require replica identity)",
             )
         })?;
-        Ok(Self::replica_before(cols, old))
+        Self::replica_before(cols, old)
     }
 
     fn snapshot_cdc_rows(lsn_id: &[u8]) -> Vec<WalRowMeta> {
@@ -248,26 +234,29 @@ impl DataSourcePostgresPlugin {
         mutation: MutationKind,
         lsn: u64,
         before: Option<BeforeImage>,
-    ) -> IngestBatch {
+    ) -> io::Result<IngestBatch> {
         let namespace = format!("postgres.{}", table);
         let offset_key = OffsetKey::new(namespace.clone(), table.to_string());
-        let json_str = Self::tuple_to_json(columns, tuple);
-        let bytes = json_str.len();
+        let mut builder = PgArrowBuilder::from_logical_columns(columns)?;
+        builder.append_text_tuple(tuple)?;
+        let batch = builder.finish()?;
+        let data = encode_arrow_ipc(&batch)?;
+        let bytes = data.len();
         let lsn_id = lsn.to_be_bytes().to_vec();
         let mut meta = WalRowMeta::new(mutation, lsn_id.clone(), lsn_id);
         if let Some(before) = before {
             meta = meta.with_before(before);
         }
-        IngestBatch::new_with_offset_pos(
+        Ok(IngestBatch::new_with_offset_pos(
             ingest_config,
             offset_key,
-            json_str,
+            data,
             bytes,
             lsn,
             format!("postgres://{}", table),
             Some(namespace),
             Some(vec![meta]),
-        )
+        ))
     }
 
     fn replica_key_parts(cols: &[PgColumn], tuple: &[Option<String>]) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -280,8 +269,8 @@ impl DataSourcePostgresPlugin {
             .collect()
     }
 
-    fn replica_business_key(cols: &[PgColumn], tuple: &[Option<String>]) -> Vec<u8> {
-        Self::replica_before(cols, tuple).key
+    fn replica_business_key(cols: &[PgColumn], tuple: &[Option<String>]) -> io::Result<Vec<u8>> {
+        Ok(Self::replica_before(cols, tuple)?.key)
     }
 
     fn stamp_source_transaction(batches: &mut [IngestBatch], commit_lsn: u64) {
@@ -295,70 +284,77 @@ impl DataSourcePostgresPlugin {
         }
     }
 
+    fn validate_snapshot_config(&self) -> io::Result<()> {
+        if self.config.query.is_some() && self.config.tables.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Postgres config.query cannot be combined with config.tables",
+            ));
+        }
+        if self.config.query.is_some() && self.cdc_mode() != SourceCdcMode::Snapshot {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Postgres config.query is snapshot-only and cannot be combined with CDC",
+            ));
+        }
+        Ok(())
+    }
+
     async fn sync_snapshot(&mut self, ctx: Arc<dyn SourceSyncContext>) -> io::Result<()> {
+        self.validate_snapshot_config()?;
         let ingest_config = runtime_child_config();
         let conn_str = self.connection_string();
-        let (client, conn) = tokio_postgres::connect(&conn_str, NoTls)
+        if let Some(ref query) = self.config.query {
+            snapshot::copy_query(
+                &conn_str,
+                query,
+                &ingest_config,
+                ctx,
+                snapshot_batch_rows(self.config.batch_size_rows),
+            )
+            .await?;
+            info!("Runtime Postgres query snapshot complete; CDC disabled");
+            return Ok(());
+        }
+        let tables = self.list_tables(&conn_str).await?;
+        let exported = snapshot::export_repeatable_snapshot(&conn_str).await?;
+        snapshot::copy_tables(
+            &conn_str,
+            &tables,
+            &ingest_config,
+            ctx,
+            None,
+            snapshot_batch_rows(self.config.batch_size_rows),
+            Some(&exported.name),
+        )
+        .await?;
+        drop(exported);
+        info!("Runtime Postgres snapshot complete; CDC disabled");
+        Ok(())
+    }
+
+    async fn list_tables(&self, conn_str: &str) -> io::Result<Vec<String>> {
+        if let Some(ref configured) = self.config.tables {
+            return Ok(configured.clone());
+        }
+        let (client, conn) = tokio_postgres::connect(conn_str, NoTls)
             .await
             .map_err(|err| io::Error::other(err.to_string()))?;
         tokio::spawn(async move {
             if let Err(err) = conn.await {
-                tracing::error!("Postgres snapshot connection error: {}", err);
+                tracing::error!("Postgres catalog connection error: {err}");
             }
         });
-
-        let tables = if let Some(ref configured) = self.config.tables {
-            configured.clone()
-        } else {
-            client
-                .query(
-                    "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
-                    &[],
-                )
-                .await
-                .map_err(|err| io::Error::other(err.to_string()))?
-                .iter()
-                .map(|row| row.get::<_, String>(0))
-                .collect()
-        };
-
-        let batch_size = self.config.batch_size_rows.unwrap_or(10_000);
-        for table_name in &tables {
-            let namespace = format!("postgres.{}", table_name);
-            let offset_key = OffsetKey::new(namespace.clone(), table_name.clone());
-
-            info!("Runtime Postgres snapshot: reading {}", table_name);
-            let rows = client
-                .query(&format!("SELECT * FROM {}", table_name), &[])
-                .await
-                .map_err(|err| io::Error::other(err.to_string()))?;
-
-            let mut current_batch = Vec::new();
-            for row in &rows {
-                let json_str = Self::row_to_json(row);
-                let bytes = json_str.len();
-                current_batch.push(IngestBatch::new(
-                    &ingest_config,
-                    offset_key.clone(),
-                    json_str,
-                    bytes,
-                    format!("postgres://{}", table_name),
-                    Some(namespace.clone()),
-                    None,
-                ));
-
-                if let Some(full) = take_row_count_batch(&mut current_batch, batch_size) {
-                    self.ingest_batches(full, ctx.as_ref())?;
-                }
-            }
-
-            if !current_batch.is_empty() {
-                self.ingest_batches(current_batch, ctx.as_ref())?;
-            }
-        }
-
-        info!("Runtime Postgres snapshot complete; CDC disabled");
-        Ok(())
+        client
+            .query(
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
+                &[],
+            )
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?
+            .iter()
+            .map(|row| Ok(row.get::<_, String>(0)))
+            .collect()
     }
 
     async fn sync_cdc(
@@ -366,6 +362,7 @@ impl DataSourcePostgresPlugin {
         ctx: Arc<dyn SourceSyncContext>,
         mode: SourceCdcMode,
     ) -> io::Result<()> {
+        self.validate_snapshot_config()?;
         let conn_str = self.connection_string();
         let slot_name = self.slot_name();
         let pub_name = self.publication_name();
@@ -379,17 +376,22 @@ impl DataSourcePostgresPlugin {
             }
         });
 
-        let pub_sql = format!(
-            "SELECT 1 FROM pg_publication WHERE pubname = '{}'",
-            pub_name
-        );
-        let pub_rows = ddl_client.query(&pub_sql, &[]).await.map_err(|err| {
-            io::Error::other(format!(
-                "checking Postgres publication {pub_name} failed: {err:?}"
-            ))
-        })?;
+        let pub_rows = ddl_client
+            .query(
+                "SELECT 1 FROM pg_publication WHERE pubname = $1",
+                &[&pub_name],
+            )
+            .await
+            .map_err(|err| {
+                io::Error::other(format!(
+                    "checking Postgres publication {pub_name} failed: {err:?}"
+                ))
+            })?;
         if pub_rows.is_empty() {
-            let create_pub = format!("CREATE PUBLICATION {} FOR ALL TABLES", pub_name);
+            let create_pub = format!(
+                "CREATE PUBLICATION {} FOR ALL TABLES",
+                quote_pg_ident(&pub_name)
+            );
             ddl_client.execute(&create_pub, &[]).await.map_err(|err| {
                 io::Error::other(format!(
                     "creating Postgres publication {pub_name} failed: {err:?}"
@@ -402,52 +404,59 @@ impl DataSourcePostgresPlugin {
         let stored_lsn = self.stored_resume_lsn(ctx.as_ref(), &slot_name)?;
         let resume_mode = stored_lsn.is_some();
 
-        let snapshot_lsn: u64 = if let Some(lsn_val) = stored_lsn {
+        let should_run_snapshot = mode.includes_initial_snapshot() && !resume_mode;
+        let (snapshot_lsn, exported_snapshot) = if let Some(lsn_val) = stored_lsn {
             info!(
                 "Runtime Postgres CDC: resuming from stored LSN {} (slot {})",
                 lsn_val, slot_name
             );
-            lsn_val
+            (lsn_val, None)
         } else {
-            let slot_exists_sql = format!(
-                "SELECT confirmed_flush_lsn::text AS lsn FROM pg_replication_slots WHERE slot_name = '{}'",
-                slot_name
-            );
             let existing_rows = ddl_client
-                .query(&slot_exists_sql, &[])
+                .query(
+                    "SELECT confirmed_flush_lsn::text AS lsn FROM pg_replication_slots WHERE slot_name = $1",
+                    &[&slot_name],
+                )
                 .await
                 .map_err(|err| io::Error::other(err.to_string()))?;
 
             if let Some(row) = existing_rows.first() {
-                let lsn_str: String = row.get("lsn");
-                let lsn_val = parse_pg_lsn(&lsn_str);
+                let lsn_str = required_lsn_text(row, "lsn")?;
+                let lsn_val = parse_pg_lsn(&lsn_str)?;
                 info!(
                     "Runtime Postgres CDC: reusing existing slot {} at LSN {} ({})",
                     slot_name, lsn_str, lsn_val
                 );
-                lsn_val
+                let exported = if should_run_snapshot {
+                    Some(snapshot::export_repeatable_snapshot(&conn_str).await?)
+                } else {
+                    None
+                };
+                (lsn_val, exported)
+            } else if should_run_snapshot {
+                create_logical_slot_export_snapshot(&conn_str, &slot_name).await?
             } else {
-                let slot_sql = format!(
-                    "SELECT lsn::text AS lsn FROM pg_create_logical_replication_slot('{}', 'pgoutput')",
-                    slot_name
-                );
-                let slot_row = ddl_client.query_one(&slot_sql, &[]).await.map_err(|err| {
-                    io::Error::other(format!(
-                        "creating Postgres logical replication slot {slot_name} failed: {err:?}"
-                    ))
-                })?;
-
-                let consistent_point: String = slot_row.get("lsn");
-                let lsn_val = parse_pg_lsn(&consistent_point);
+                let slot_row = ddl_client
+                    .query_one(
+                        "SELECT lsn::text AS lsn FROM pg_create_logical_replication_slot($1, 'pgoutput')",
+                        &[&slot_name],
+                    )
+                    .await
+                    .map_err(|err| {
+                        io::Error::other(format!(
+                            "creating Postgres logical replication slot {slot_name} failed: {err:?}"
+                        ))
+                    })?;
+                let consistent_point = required_lsn_text(&slot_row, "lsn")?;
+                let lsn_val = parse_pg_lsn(&consistent_point)?;
                 info!(
                     "Runtime Postgres CDC: created slot {} at LSN {} ({})",
                     slot_name, consistent_point, lsn_val
                 );
-                lsn_val
+                (lsn_val, None)
             }
         };
 
-        let should_run_snapshot = mode.includes_initial_snapshot() && !resume_mode;
         let tables: Vec<String> = if should_run_snapshot {
             let table_rows = ddl_client
                 .query(
@@ -478,45 +487,22 @@ impl DataSourcePostgresPlugin {
             Vec::new()
         };
 
-        let batch_size = self.config.batch_size_rows.unwrap_or(10_000);
         let snapshot_lsn_typed = pgwire_replication::Lsn::from(snapshot_lsn);
         let lsn_id = Self::lsn_bytes(snapshot_lsn_typed);
-
-        for table_name in &tables {
-            let namespace = format!("postgres.{}", table_name);
-            let offset_key = OffsetKey::new(namespace.clone(), table_name.clone());
-
-            info!("Runtime Postgres CDC snapshot: reading {}", table_name);
-            let query = format!("SELECT * FROM {}", table_name);
-            let rows = ddl_client
-                .query(&query, &[])
-                .await
-                .map_err(|err| io::Error::other(err.to_string()))?;
-
-            let mut current_batch = Vec::new();
-            for row in &rows {
-                let json_str = Self::row_to_json(row);
-                let bytes = json_str.len();
-                current_batch.push(IngestBatch::new_with_offset_pos(
-                    &ingest_config,
-                    offset_key.clone(),
-                    json_str,
-                    bytes,
-                    snapshot_lsn,
-                    format!("postgres://{}", table_name),
-                    Some(namespace.clone()),
-                    Some(Self::snapshot_cdc_rows(&lsn_id)),
-                ));
-
-                if let Some(full) = take_row_count_batch(&mut current_batch, batch_size) {
-                    self.ingest_batches(full, ctx.as_ref())?;
-                }
-            }
-
-            if !current_batch.is_empty() {
-                self.ingest_batches(current_batch, ctx.as_ref())?;
-            }
+        if !tables.is_empty() {
+            let meta = WalRowMeta::new(MutationKind::Snapshot, lsn_id.clone(), lsn_id.clone());
+            snapshot::copy_tables(
+                &conn_str,
+                &tables,
+                &ingest_config,
+                Arc::clone(&ctx),
+                Some(meta),
+                snapshot_batch_rows(self.config.batch_size_rows),
+                exported_snapshot.as_ref().map(|s| s.name.as_str()),
+            )
+            .await?;
         }
+        drop(exported_snapshot);
 
         if should_run_snapshot {
             self.store_resume_checkpoint(ctx.as_ref(), &slot_name, snapshot_lsn)?;
@@ -592,7 +578,7 @@ impl DataSourcePostgresPlugin {
             }
             match event {
                 ReplicationEvent::XLogData { data, wal_end, .. } => {
-                    let Some(msg) = pgoutput::parse(&data) else {
+                    let Some(msg) = pgoutput::parse(&data)? else {
                         continue;
                     };
 
@@ -611,49 +597,46 @@ impl DataSourcePostgresPlugin {
                             relation_map.insert(oid, (qualified, columns));
                         }
                         PgOutputMessage::Insert { oid, new_row } => {
-                            if let Some((table, cols)) = relation_map.get(&oid) {
-                                pending_batches.push(self.cdc_batch(
-                                    &ingest_config,
-                                    table,
-                                    cols,
-                                    &new_row,
-                                    MutationKind::Insert,
-                                    wal_end.as_u64(),
-                                    None,
-                                ));
-                            }
+                            let (table, cols) = cdc_relation(&relation_map, oid, "INSERT")?;
+                            pending_batches.push(self.cdc_batch(
+                                &ingest_config,
+                                table,
+                                cols,
+                                &new_row,
+                                MutationKind::Insert,
+                                wal_end.as_u64(),
+                                None,
+                            )?);
                         }
                         PgOutputMessage::Update {
                             oid,
                             new_row,
                             old_row,
                         } => {
-                            if let Some((table, cols)) = relation_map.get(&oid) {
-                                let before = Self::update_before(cols, old_row.as_deref())?;
-                                pending_batches.push(self.cdc_batch(
-                                    &ingest_config,
-                                    table,
-                                    cols,
-                                    &new_row,
-                                    MutationKind::Update,
-                                    wal_end.as_u64(),
-                                    Some(before),
-                                ));
-                            }
+                            let (table, cols) = cdc_relation(&relation_map, oid, "UPDATE")?;
+                            let before = Self::update_before(cols, old_row.as_deref())?;
+                            pending_batches.push(self.cdc_batch(
+                                &ingest_config,
+                                table,
+                                cols,
+                                &new_row,
+                                MutationKind::Update,
+                                wal_end.as_u64(),
+                                Some(before),
+                            )?);
                         }
                         PgOutputMessage::Delete { oid, old_row } => {
-                            if let Some((table, cols)) = relation_map.get(&oid) {
-                                let before = Self::replica_before(cols, &old_row);
-                                pending_batches.push(self.cdc_batch(
-                                    &ingest_config,
-                                    table,
-                                    cols,
-                                    &old_row,
-                                    MutationKind::Delete,
-                                    wal_end.as_u64(),
-                                    Some(before),
-                                ));
-                            }
+                            let (table, cols) = cdc_relation(&relation_map, oid, "DELETE")?;
+                            let before = Self::replica_before(cols, &old_row)?;
+                            pending_batches.push(self.cdc_batch(
+                                &ingest_config,
+                                table,
+                                cols,
+                                &old_row,
+                                MutationKind::Delete,
+                                wal_end.as_u64(),
+                                Some(before),
+                            )?);
                         }
                     }
                 }
@@ -665,11 +648,7 @@ impl DataSourcePostgresPlugin {
                         ctx.as_ref(),
                     )?;
                     client.update_applied_lsn(lsn);
-                    if let Err(err) =
-                        self.store_resume_checkpoint(ctx.as_ref(), &slot_name, lsn_u64)
-                    {
-                        warn!("trailing Postgres LSN store failed after WAL durability: {err}");
-                    }
+                    self.store_resume_checkpoint(ctx.as_ref(), &slot_name, lsn_u64)?;
                 }
                 ReplicationEvent::KeepAlive { .. } | ReplicationEvent::StoppedAt { .. } => {
                     unreachable!("classified before this match")
@@ -736,20 +715,118 @@ fn idle_remaining(idle: Duration, since_data: Duration) -> Option<Duration> {
     idle.checked_sub(since_data).filter(|left| !left.is_zero())
 }
 
-fn parse_pg_lsn(lsn_str: &str) -> u64 {
-    let parts: Vec<&str> = lsn_str.split('/').collect();
-    if parts.len() != 2 {
-        warn!("Invalid LSN format: {}", lsn_str);
-        return 0;
+async fn create_logical_slot_export_snapshot(
+    conn_str: &str,
+    slot_name: &str,
+) -> io::Result<(u64, Option<snapshot::ExportedSnapshot>)> {
+    if slot_name.is_empty()
+        || !slot_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Postgres replication slot name {slot_name:?} is not a valid identifier"),
+        ));
     }
-    let high = u64::from_str_radix(parts[0], 16).unwrap_or(0);
-    let low = u64::from_str_radix(parts[1], 16).unwrap_or(0);
-    (high << 32) | low
+    let repl_str = format!("{conn_str} replication=database");
+    let (client, conn) = tokio_postgres::connect(&repl_str, NoTls)
+        .await
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    tokio::spawn(async move {
+        if let Err(err) = conn.await {
+            tracing::error!("Postgres replication slot connection error: {err}");
+        }
+    });
+    let messages = client
+        .simple_query(&format!(
+            "CREATE_REPLICATION_SLOT {slot_name} LOGICAL pgoutput EXPORT_SNAPSHOT"
+        ))
+        .await
+        .map_err(|err| {
+            io::Error::other(format!(
+                "creating Postgres logical replication slot {slot_name} with EXPORT_SNAPSHOT failed: {err:?}"
+            ))
+        })?;
+    let mut snapshot_name = None;
+    let mut consistent_point = None;
+    for message in messages {
+        if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
+            snapshot_name = row.get("snapshot_name").map(str::to_string);
+            consistent_point = row.get("consistent_point").map(str::to_string);
+        }
+    }
+    let snapshot_name = snapshot_name.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("CREATE_REPLICATION_SLOT {slot_name} did not return snapshot_name"),
+        )
+    })?;
+    let consistent_point = consistent_point.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("CREATE_REPLICATION_SLOT {slot_name} did not return consistent_point"),
+        )
+    })?;
+    let lsn_val = parse_pg_lsn(&consistent_point)?;
+    info!(
+        "Runtime Postgres CDC: created slot {slot_name} at LSN {consistent_point} ({lsn_val}) snapshot {snapshot_name}"
+    );
+    Ok((
+        lsn_val,
+        Some(snapshot::ExportedSnapshot::hold(snapshot_name, client)),
+    ))
+}
+
+fn cdc_relation<'a>(
+    relation_map: &'a HashMap<u32, (String, Vec<PgColumn>)>,
+    oid: u32,
+    kind: &str,
+) -> io::Result<&'a (String, Vec<PgColumn>)> {
+    relation_map.get(&oid).ok_or_else(|| {
+        io::Error::other(format!(
+            "Postgres CDC {kind} for relation oid {oid} has no preceding Relation message"
+        ))
+    })
+}
+
+fn required_lsn_text(row: &tokio_postgres::Row, field: &str) -> io::Result<String> {
+    let value: Option<String> = row
+        .try_get(field)
+        .map_err(|err| io::Error::other(format!("Postgres {field}: {err}")))?;
+    value
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| io::Error::other(format!("Postgres {field} is missing")))
+}
+
+fn parse_pg_lsn(lsn_str: &str) -> io::Result<u64> {
+    let mut parts = lsn_str.split('/');
+    let (Some(high_s), Some(low_s), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Postgres LSN {lsn_str:?} is not hi/lo hex"),
+        ));
+    };
+    let high = u64::from_str_radix(high_s, 16).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Postgres LSN {lsn_str:?} high: {err}"),
+        )
+    })?;
+    let low = u64::from_str_radix(low_s, 16).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Postgres LSN {lsn_str:?} low: {err}"),
+        )
+    })?;
+    Ok((high << 32) | low)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgwire_replication::Lsn;
+    use skippr_runtime_sdk::source_compat::take_row_count_batch;
 
     fn plugin(cdc_mode: SourceCdcMode) -> DataSourcePostgresPlugin {
         DataSourcePostgresPlugin::with_runtime_config(DataSourcePostgresPluginConfig {
@@ -845,24 +922,28 @@ mod tests {
             type_oid: 23,
         }];
         let batches = vec![
-            plugin.cdc_batch(
-                &cfg,
-                "people",
-                &cols,
-                &[Some("1".into())],
-                MutationKind::Insert,
-                1,
-                None,
-            ),
-            plugin.cdc_batch(
-                &cfg,
-                "people",
-                &cols,
-                &[Some("2".into())],
-                MutationKind::Insert,
-                2,
-                None,
-            ),
+            plugin
+                .cdc_batch(
+                    &cfg,
+                    "people",
+                    &cols,
+                    &[Some("1".into())],
+                    MutationKind::Insert,
+                    1,
+                    None,
+                )
+                .unwrap(),
+            plugin
+                .cdc_batch(
+                    &cfg,
+                    "people",
+                    &cols,
+                    &[Some("2".into())],
+                    MutationKind::Insert,
+                    2,
+                    None,
+                )
+                .unwrap(),
         ];
         let batches =
             DataSourcePostgresPlugin::prepare_cdc_flush(batches, CdcFlush::Commit { lsn: 99 });
@@ -894,7 +975,7 @@ mod tests {
             DataSourcePostgresPlugin::update_before(&cols, Some(&[Some("7".into())])).unwrap();
         assert_eq!(
             before.key,
-            DataSourcePostgresPlugin::replica_business_key(&cols, &[Some("7".into())])
+            DataSourcePostgresPlugin::replica_business_key(&cols, &[Some("7".into())]).unwrap()
         );
     }
 
@@ -904,10 +985,10 @@ mod tests {
             name: "id".into(),
             type_oid: 23,
         }];
-        let before = DataSourcePostgresPlugin::replica_before(&cols, &[Some("7".into())]);
+        let before = DataSourcePostgresPlugin::replica_before(&cols, &[Some("7".into())]).unwrap();
         assert_eq!(
             before.key,
-            DataSourcePostgresPlugin::replica_business_key(&cols, &[Some("7".into())])
+            DataSourcePostgresPlugin::replica_business_key(&cols, &[Some("7".into())]).unwrap()
         );
         assert!(!before.row.is_empty());
     }
@@ -920,15 +1001,17 @@ mod tests {
             name: "id".into(),
             type_oid: 23,
         }];
-        let batch = plugin.cdc_batch(
-            &cfg,
-            "people",
-            &cols,
-            &[Some("1".into())],
-            MutationKind::Insert,
-            1,
-            None,
-        );
+        let batch = plugin
+            .cdc_batch(
+                &cfg,
+                "people",
+                &cols,
+                &[Some("1".into())],
+                MutationKind::Insert,
+                1,
+                None,
+            )
+            .unwrap();
         let flushed = DataSourcePostgresPlugin::prepare_cdc_flush(vec![batch], CdcFlush::Idle);
         assert!(flushed[0].cdc_rows.as_ref().unwrap()[0]
             .source_transaction_id
@@ -943,24 +1026,28 @@ mod tests {
             name: "id".into(),
             type_oid: 23,
         }];
-        let idle_row = plugin.cdc_batch(
-            &cfg,
-            "people",
-            &cols,
-            &[Some("1".into())],
-            MutationKind::Insert,
-            1,
-            None,
-        );
-        let commit_row = plugin.cdc_batch(
-            &cfg,
-            "people",
-            &cols,
-            &[Some("2".into())],
-            MutationKind::Insert,
-            2,
-            None,
-        );
+        let idle_row = plugin
+            .cdc_batch(
+                &cfg,
+                "people",
+                &cols,
+                &[Some("1".into())],
+                MutationKind::Insert,
+                1,
+                None,
+            )
+            .unwrap();
+        let commit_row = plugin
+            .cdc_batch(
+                &cfg,
+                "people",
+                &cols,
+                &[Some("2".into())],
+                MutationKind::Insert,
+                2,
+                None,
+            )
+            .unwrap();
         let idle = DataSourcePostgresPlugin::prepare_cdc_flush(vec![idle_row], CdcFlush::Idle);
         let commit = DataSourcePostgresPlugin::prepare_cdc_flush(
             vec![commit_row],
@@ -994,28 +1081,87 @@ mod tests {
             type_oid: 23,
         }];
         let mut current = vec![
-            plugin.cdc_batch(
-                &cfg,
-                "people",
-                &cols,
-                &[Some("1".into())],
-                MutationKind::Insert,
-                1,
-                None,
-            ),
-            plugin.cdc_batch(
-                &cfg,
-                "people",
-                &cols,
-                &[Some("2".into())],
-                MutationKind::Insert,
-                2,
-                None,
-            ),
+            plugin
+                .cdc_batch(
+                    &cfg,
+                    "people",
+                    &cols,
+                    &[Some("1".into())],
+                    MutationKind::Insert,
+                    1,
+                    None,
+                )
+                .unwrap(),
+            plugin
+                .cdc_batch(
+                    &cfg,
+                    "people",
+                    &cols,
+                    &[Some("2".into())],
+                    MutationKind::Insert,
+                    2,
+                    None,
+                )
+                .unwrap(),
         ];
         let full = take_row_count_batch(&mut current, 2).unwrap();
         assert_eq!(full.len(), 2);
         assert!(current.is_empty());
         assert!(take_row_count_batch(&mut current, 2).is_none());
+    }
+
+    #[test]
+    fn cdc_relation_missing_oid_is_err() {
+        let map = HashMap::new();
+        let err = cdc_relation(&map, 42, "INSERT").unwrap_err();
+        assert!(err.to_string().contains("oid 42"));
+        assert!(err.to_string().contains("Relation"));
+    }
+
+    #[test]
+    fn pgoutput_xlog_does_not_skip_unparseable_or_unknown_oid() {
+        let prod = include_str!("source.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(
+            !prod.contains("let Some(msg) = pgoutput::parse(&data) else {"),
+            "unparseable pgoutput must fail closed, not continue"
+        );
+        assert!(
+            prod.contains("cdc_relation(&relation_map, oid, \"INSERT\")"),
+            "INSERT without Relation must fail closed"
+        );
+        assert!(
+            prod.contains("cdc_relation(&relation_map, oid, \"UPDATE\")"),
+            "UPDATE without Relation must fail closed"
+        );
+        assert!(
+            prod.contains("cdc_relation(&relation_map, oid, \"DELETE\")"),
+            "DELETE without Relation must fail closed"
+        );
+    }
+
+    #[test]
+    fn parse_pg_lsn_rejects_empty_and_non_hex() {
+        assert_eq!(parse_pg_lsn("0/0").unwrap(), 0);
+        assert_eq!(parse_pg_lsn("1/A").unwrap(), (1u64 << 32) | 10);
+        assert!(parse_pg_lsn("").unwrap_err().to_string().contains("LSN"));
+        assert!(parse_pg_lsn("not-an-lsn")
+            .unwrap_err()
+            .to_string()
+            .contains("LSN"));
+        assert!(parse_pg_lsn("1").unwrap_err().to_string().contains("LSN"));
+        assert!(parse_pg_lsn("zz/1")
+            .unwrap_err()
+            .to_string()
+            .contains("LSN"));
+        let prod = include_str!("source.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(prod.contains("fn required_lsn_text"));
+        assert!(!prod.contains("row.get(\"lsn\")"));
+        assert!(!prod.contains("slot_row.get(\"lsn\")"));
     }
 }

@@ -10,6 +10,32 @@ pub const EMPTY_STRUCT_MARKER_FIELD: &str = "__skippr_empty_struct";
 pub const SKIPPR_DECIMAL_PRECISION: u8 = 38;
 pub const SKIPPR_DECIMAL_SCALE: i8 = 9;
 
+/// Parse a decimal text value onto Skippr's fixed Decimal128 scale.
+pub fn skippr_decimal_i128_from_text(text: &str) -> Option<i128> {
+    let trimmed = text.trim();
+    let negative = trimmed.starts_with('-');
+    let rest = trimmed.trim_start_matches('-');
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (rest, ""),
+    };
+    let mut digits = String::from(int_part);
+    digits.push_str(frac_part);
+    let mut value: i128 = digits.parse().ok()?;
+    let have = frac_part.len() as i32;
+    let want = i32::from(SKIPPR_DECIMAL_SCALE);
+    if want > have {
+        for _ in 0..(want - have) {
+            value = value.checked_mul(10)?;
+        }
+    } else {
+        for _ in 0..(have - want) {
+            value /= 10;
+        }
+    }
+    Some(if negative { -value } else { value })
+}
+
 pub(crate) fn convert_skippr_type_to_arrow_data_type(
     skippr_type: &SkipprDataType,
 ) -> Result<DataType, ArrowError> {
@@ -79,14 +105,12 @@ fn output_metadata_field(metadata: &OutputMetadata) -> Result<Field, ArrowError>
 
 fn output_metadata_struct(metadata: &OutputMetadata) -> Result<DataType, ArrowError> {
     let mut fields = output_metadata_fields(&metadata.fields)?;
-    if !fields
-        .iter()
-        .any(|field| field.name() == EMPTY_STRUCT_MARKER_FIELD)
-    {
-        fields.insert(
-            0,
-            Field::new(EMPTY_STRUCT_MARKER_FIELD, DataType::Boolean, true),
-        );
+    if fields.is_empty() {
+        fields.push(Field::new(
+            EMPTY_STRUCT_MARKER_FIELD,
+            DataType::Boolean,
+            true,
+        ));
     }
     Ok(DataType::Struct(fields.into()))
 }
@@ -178,6 +202,15 @@ mod tests {
     #[allow(unused_imports)]
     use arrow::datatypes::{DataType, Field};
     use std::collections::HashMap;
+
+    #[test]
+    fn skippr_decimal_text_uses_fixed_scale() {
+        assert_eq!(
+            skippr_decimal_i128_from_text("123.45"),
+            Some(123_450_000_000)
+        );
+        assert_eq!(skippr_decimal_i128_from_text("-1"), Some(-1_000_000_000));
+    }
 
     #[test]
     fn wal_schema_fingerprint_is_16_hex_chars() {
@@ -416,10 +449,10 @@ mod tests {
                 // Check that item type is a Struct
                 match item_field.data_type() {
                     DataType::Struct(struct_fields) => {
-                        assert_eq!(struct_fields.len(), 3);
+                        assert_eq!(struct_fields.len(), 2);
                         assert!(struct_fields
                             .iter()
-                            .any(|f| f.name() == EMPTY_STRUCT_MARKER_FIELD));
+                            .all(|f| f.name() != EMPTY_STRUCT_MARKER_FIELD));
 
                         // Check name field
                         let name_field = struct_fields.iter().find(|f| f.name() == "name").unwrap();
@@ -562,10 +595,10 @@ mod tests {
                 // Check that the list items are structs
                 match item_field.data_type() {
                     DataType::Struct(struct_fields) => {
-                        assert_eq!(struct_fields.len(), 4); // marker, name, age, emails
+                        assert_eq!(struct_fields.len(), 3); // name, age, emails
                         assert!(struct_fields
                             .iter()
-                            .any(|f| f.name() == EMPTY_STRUCT_MARKER_FIELD));
+                            .all(|f| f.name() != EMPTY_STRUCT_MARKER_FIELD));
 
                         // Check emails field is an array of strings
                         let emails_field =
@@ -628,10 +661,10 @@ mod tests {
         // Check that imu field is a Struct
         match imu_field.data_type() {
             DataType::Struct(struct_fields) => {
-                assert_eq!(struct_fields.len(), 2);
+                assert_eq!(struct_fields.len(), 1);
                 assert!(struct_fields
                     .iter()
-                    .any(|f| f.name() == EMPTY_STRUCT_MARKER_FIELD));
+                    .all(|f| f.name() != EMPTY_STRUCT_MARKER_FIELD));
 
                 // Check the array field inside the struct
                 let array_field = struct_fields

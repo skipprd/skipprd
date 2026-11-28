@@ -15,7 +15,7 @@ Skipprd writes each batch to its write-ahead log (WAL) before the destination. A
 |---|---|
 | Warehouses and lakes | [Athena](/connectors/outputs/athena), [Athena Iceberg](/connectors/outputs/athenaiceberg), [BigQuery](/connectors/outputs/bigquery), [ClickHouse](/connectors/outputs/clickhouse), [Databricks](/connectors/outputs/databricks), [DuckDB](/connectors/outputs/duckdb), [MotherDuck](/connectors/outputs/motherduck), [PostgreSQL](/connectors/outputs/postgres), [Redshift](/connectors/outputs/redshift), [SkipprLake](/connectors/outputs/skipprlake), [Snowflake](/connectors/outputs/snowflake), [Synapse](/connectors/outputs/synapse) |
 | Cloud storage | [Azure Blob](/connectors/outputs/azure_blob), [GCS](/connectors/outputs/gcs), [S3](/connectors/outputs/s3), [SFTP](/connectors/outputs/sftp) |
-| Messaging and local | [AMQP](/connectors/outputs/amqp), [Local file](/connectors/outputs/file), [Stdout](/connectors/outputs/stdout) |
+| Messaging and local | [AMQP](/connectors/outputs/amqp), [Kafka](/connectors/outputs/kafka), [Local file](/connectors/outputs/file), [Stdout](/connectors/outputs/stdout) |
 
 Each connector page lists its fields, how tables and files are named, and what permissions it needs.
 

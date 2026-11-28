@@ -82,8 +82,10 @@ impl DataSourceSocketPlugin {
         self.config.batch_size_bytes.unwrap_or(1).max(1) as usize
     }
 
-    fn whole_payload(&self) -> bool {
-        InputFormat::from_option(self.config.format.as_deref()).requires_whole_payload()
+    fn whole_payload(&self) -> Result<bool, std::io::Error> {
+        InputFormat::from_option(self.config.format.as_deref())
+            .map(|format| format.requires_whole_payload())
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
     }
 
     fn dispatch_batch(
@@ -155,7 +157,7 @@ impl DataSource for DataSourceSocketPlugin {
                 while RUNNING.read().load(Ordering::SeqCst) {
                     match tokio::time::timeout(Duration::from_secs(1), listener.accept()).await {
                         Ok(Ok((stream, _addr))) => {
-                            if self.whole_payload() {
+                            if self.whole_payload()? {
                                 let mut reader = tokio::io::BufReader::new(stream);
                                 let mut buffer = Vec::new();
                                 reader.read_to_end(&mut buffer).await?;
@@ -193,7 +195,7 @@ impl DataSource for DataSourceSocketPlugin {
                         .await
                     {
                         Ok(Ok((len, _addr))) => {
-                            if self.whole_payload() {
+                            if self.whole_payload()? {
                                 self.dispatch_batch(
                                     buf[..len].to_vec(),
                                     &mut counter,
@@ -225,7 +227,7 @@ impl DataSource for DataSourceSocketPlugin {
                 while RUNNING.read().load(Ordering::SeqCst) {
                     match tokio::time::timeout(Duration::from_secs(1), listener.accept()).await {
                         Ok(Ok((stream, _addr))) => {
-                            if self.whole_payload() {
+                            if self.whole_payload()? {
                                 let mut reader = tokio::io::BufReader::new(stream);
                                 let mut buffer = Vec::new();
                                 reader.read_to_end(&mut buffer).await?;

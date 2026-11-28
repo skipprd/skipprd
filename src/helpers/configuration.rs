@@ -687,8 +687,19 @@ impl Config {
     /// What a pipeline must satisfy before it runs: its references resolve
     /// and the whole config passes, including entries that must decode.
     pub fn validate_pipeline_for_run(&self, name: &str) -> Result<(), String> {
-        self.validate_pipeline(name)?;
-        self.check_whole_config(WholeConfigCheck::Run)
+        if !self.pipelines.contains_key(name) {
+            return Err(format!(
+                "Invalid configuration: pipeline '{name}' is not defined."
+            ));
+        }
+        let bound = self.bind_pipeline(name);
+        let mut violations = bound.pipeline_dependency_violations();
+        violations.extend(bound.whole_config_violations());
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations.join("\n"))
+        }
     }
 
     /// This config narrowed to pipeline `name` and the registry entries it
@@ -1172,7 +1183,7 @@ impl Config {
             .as_ref()
             .and_then(|registry| registry.get(&deadletter_name))
         {
-            Some(entry) => Ok(Some(entry.config.clone())),
+            Some(entry) => Self::pinned_output_plugin_config(entry.config.clone()).map(Some),
             None => Err(format!(
                 "Deadletter sink '{}' was configured but not found in deadletter_sinks.",
                 reference
@@ -1783,6 +1794,12 @@ impl Config {
     }
 
     pub fn get_config_dependency_violations(&self) -> Vec<String> {
+        let mut violations = self.pipeline_dependency_violations();
+        violations.extend(self.whole_config_violations());
+        violations
+    }
+
+    pub(crate) fn pipeline_dependency_violations(&self) -> Vec<String> {
         let mut violations: Vec<String> = Vec::new();
 
         let batch_time_unit =
@@ -1862,49 +1879,57 @@ impl Config {
             }
         }
 
-        violations.extend(self.whole_config_violations());
-        for (name, named_pipeline) in &self.pipelines {
-            if let Some(transform) = named_pipeline.transform.as_ref() {
-                violations.extend(Self::transform_shape_violations(name, transform));
-            }
-            violations.extend(Self::table_ops_violations(self, name, named_pipeline));
-            if let Ok(crate::pipeline_type::PipelineType::Copy) =
-                crate::pipeline_type::resolve_pipeline_type(
-                    named_pipeline.r#type,
-                    named_pipeline.cdc.is_some(),
-                )
-            {
-                if let Some(err) = Self::copy_pipeline_violations(named_pipeline) {
-                    violations.push(format!("pipeline '{name}' {err}"));
+        if let Some(active) = self.active_pipeline.as_ref() {
+            if let Some((name, named_pipeline)) = self.pipelines.get_key_value(active) {
+                if let Some(transform) = named_pipeline.transform.as_ref() {
+                    violations.extend(Self::transform_shape_violations(name, transform));
+                }
+                violations.extend(Self::table_ops_violations(self, name, named_pipeline));
+                if let Ok(crate::pipeline_type::PipelineType::Copy) =
+                    crate::pipeline_type::resolve_pipeline_type(
+                        named_pipeline.r#type,
+                        named_pipeline.cdc.is_some(),
+                    )
+                {
+                    if let Some(err) = Self::copy_pipeline_violations(named_pipeline) {
+                        violations.push(format!("pipeline '{name}' {err}"));
+                    }
                 }
             }
         }
-        match self.pipeline_type() {
-            Ok(pipeline_type) => {
-                if pipeline_type == crate::pipeline_type::PipelineType::Copy {
-                    if let Some(err) = Self::copy_pipeline_violations(&pipeline) {
-                        violations.push(err);
+        if config.pipelines.contains_key(&pipeline_name) {
+            match self.pipeline_type() {
+                Ok(pipeline_type) => {
+                    let source_format = match self.get_pipeline_input_plugin_config() {
+                        Ok(entry) => Some(entry.input_format()),
+                        Err(err) => {
+                            violations.push(err);
+                            None
+                        }
+                    };
+                    if self.get_pipeline_config().data_sink.is_some() {
+                        match self.get_pipeline_output_plugin_config() {
+                            Ok(entry) => {
+                                if let Err(err) =
+                                    entry.resolved_output_format(pipeline_type, source_format)
+                                {
+                                    violations.push(err);
+                                }
+                            }
+                            Err(err) => violations.push(err),
+                        }
+                    }
+                    if let Ok(Some(entry)) = self.get_pipeline_deadletter_plugin_config() {
+                        if let Err(err) = entry.resolved_output_format(
+                            crate::pipeline_type::PipelineType::deadletter_format_mode(),
+                            source_format,
+                        ) {
+                            violations.push(err);
+                        }
                     }
                 }
-                let source_format = self
-                    .get_pipeline_input_plugin_config()
-                    .ok()
-                    .map(|entry| entry.input_format());
-                if let Ok(entry) = self.get_pipeline_output_plugin_config() {
-                    if let Err(err) = entry.resolved_output_format(pipeline_type, source_format) {
-                        violations.push(err);
-                    }
-                }
-                if let Ok(Some(entry)) = self.get_pipeline_deadletter_plugin_config() {
-                    if let Err(err) = entry.resolved_output_format(
-                        crate::pipeline_type::PipelineType::deadletter_format_mode(),
-                        source_format,
-                    ) {
-                        violations.push(err);
-                    }
-                }
+                Err(err) => violations.push(err),
             }
-            Err(err) => violations.push(err),
         }
 
         Self::validate_env_u64(self, "SYNC_FREQUENCY", &mut violations);
@@ -2061,7 +2086,7 @@ impl Config {
             let config = serde_json::from_str(&raw_config_json).map_err(|err| {
                 format!("Invalid SKIPPR_RUNTIME_INPUT_CONFIG_JSON override: {}", err)
             })?;
-            return Ok(PluginConfigEntry {
+            return Self::pinned_input_plugin_config(PluginConfigEntry {
                 plugin_name,
                 config,
             });
@@ -2085,7 +2110,7 @@ impl Config {
             }
         };
 
-        config
+        let entry = config
             .data_sources
             .as_ref()
             .and_then(|registry| registry.get(&input_name))
@@ -2095,7 +2120,22 @@ impl Config {
                     "Invalid configuration for pipeline '{}': data_source references 'data_sources.{}', but '{}' is not defined in data_sources.",
                     pipeline_name, input_name, input_name
                 )
-            })
+            })?;
+        Self::pinned_input_plugin_config(entry)
+    }
+
+    fn pinned_input_plugin_config(
+        entry: DataSourcePluginConfig,
+    ) -> Result<DataSourcePluginConfig, String> {
+        crate::serdes::input_format::InputFormat::reject_unpinned_yaml(
+            &entry.plugin_name,
+            &entry.config,
+        )?;
+        crate::serdes::stream_mode::StreamConsumerMode::reject_unpinned_yaml(
+            &entry.plugin_name,
+            &entry.config,
+        )?;
+        Ok(entry)
     }
 
     pub fn get_pipeline_output_plugin_config(&self) -> Result<DataSinkPluginConfig, String> {
@@ -2128,7 +2168,17 @@ impl Config {
                 )
             })?;
 
-        Ok(entry.config.clone())
+        Self::pinned_output_plugin_config(entry.config.clone())
+    }
+
+    fn pinned_output_plugin_config(
+        entry: DataSinkPluginConfig,
+    ) -> Result<DataSinkPluginConfig, String> {
+        crate::serdes::kafka_format::KafkaSinkFormat::reject_unpinned_yaml(
+            &entry.plugin_name,
+            &entry.config,
+        )?;
+        Ok(entry)
     }
 
     pub fn get_pipeline_deadletter_plugin_config(
@@ -2163,6 +2213,14 @@ impl Config {
         std::env::set_var(name, value);
         let cache = ENV_CACHE.write();
         cache.insert(name.to_string(), value.to_string());
+    }
+
+    pub fn ingest_threads_or(default: usize) -> usize {
+        Self::getenv("INGEST_THREADS", "")
+            .parse::<usize>()
+            .ok()
+            .filter(|value| *value > 0)
+            .unwrap_or(default)
     }
 
     pub fn getenv(name: &str, default: &str) -> String {
@@ -2941,6 +2999,85 @@ compute:
     }
 
     #[test]
+    fn unbound_config_does_not_fan_out_copy_violations() {
+        let mut config = Config::new();
+        let mut good = Pipeline::default();
+        good.r#type = Some(crate::pipeline_type::PipelineType::Copy);
+        config.pipelines.insert("good".to_string(), good);
+        let mut bad = Pipeline::default();
+        bad.r#type = Some(crate::pipeline_type::PipelineType::Copy);
+        bad.transform = Some(Transform {
+            compute: Some(vec![ComputeItem::Sql {
+                name: "p.t".into(),
+                value: "CREATE TABLE p.t AS SELECT 1".into(),
+            }]),
+            ..Default::default()
+        });
+        config.pipelines.insert("bad".to_string(), bad);
+
+        let unbound = config.get_config_dependency_violations();
+        assert!(
+            unbound
+                .iter()
+                .all(|v| !v.contains("type: copy cannot set transform.compute")),
+            "unbound must not fan out copy checks: {unbound:?}"
+        );
+
+        let bound_bad = config
+            .bind_pipeline("bad")
+            .get_config_dependency_violations();
+        assert!(
+            bound_bad
+                .iter()
+                .any(|v| v.contains("type: copy cannot set transform.compute sql or sdl")),
+            "{bound_bad:?}"
+        );
+
+        let doctor = crate::doctor::run(&config, None);
+        assert!(
+            doctor.checks.iter().any(|c| !c.ok
+                && c.message
+                    .contains("type: copy cannot set transform.compute")),
+            "{:?}",
+            doctor.checks
+        );
+
+        let body = include_str!("configuration.rs")
+            .split("pub(crate) fn pipeline_dependency_violations")
+            .nth(1)
+            .expect("pipeline_dependency_violations")
+            .split("pub fn config_dependencies_valid")
+            .next()
+            .expect("config_dependencies_valid");
+        assert!(
+            !body.contains("None => self.pipelines.iter().collect()"),
+            "unbound must not iterate every pipeline"
+        );
+    }
+
+    #[test]
+    fn unbound_config_does_not_require_empty_pipeline_data_source() {
+        let config: Config = serde_yaml::from_str(
+            "data_sources:\n  f:\n    File:\n      path: /tmp\n      format: json\ndata_sinks:\n  d:\n    Duckdb:\n      warehouse: file:///tmp/w\npipelines:\n  perf_cell:\n    data_source: data_sources.f\n    data_sink: data_sinks.d\n",
+        )
+        .unwrap();
+        let unbound = config.get_config_dependency_violations();
+        assert!(
+            unbound
+                .iter()
+                .all(|v| !v.contains("pipeline '': data_source is required")),
+            "skipprd query loads config unbound: {unbound:?}"
+        );
+        let bound = config
+            .bind_pipeline("perf_cell")
+            .get_config_dependency_violations();
+        assert!(
+            bound.iter().all(|v| !v.contains("data_source is required")),
+            "{bound:?}"
+        );
+    }
+
+    #[test]
     fn copy_pipeline_allows_py_compute() {
         let dir = crate::compute::write_py_dir(&[(
             "enrich.py",
@@ -3196,13 +3333,17 @@ compute:
             .bind_pipeline("p")
             .get_config_dependency_violations();
         assert!(
-            violations.iter().any(|v| v.contains("TRANSFORM_IDENTITY_DATE_COLUMNS")
-                && v.contains("TRANSFORM_BATCH_TIME_UNIT")),
+            violations
+                .iter()
+                .any(|v| v.contains("TRANSFORM_IDENTITY_DATE_COLUMNS")
+                    && v.contains("TRANSFORM_BATCH_TIME_UNIT")),
             "{violations:?}"
         );
         assert!(
-            violations.iter().any(|v| v.contains("TRANSFORM_IDENTITY_DATE_COLUMNS")
-                && v.contains("TRANSFORM_BATCH_TIME_FIELDS")),
+            violations
+                .iter()
+                .any(|v| v.contains("TRANSFORM_IDENTITY_DATE_COLUMNS")
+                    && v.contains("TRANSFORM_BATCH_TIME_FIELDS")),
             "{violations:?}"
         );
 
@@ -3280,6 +3421,60 @@ compute:
 
     #[test]
     #[serial]
+    fn postgres_yaml_format_json_fails_input_plugin_config() {
+        let config: Config = serde_yaml::from_str(
+            "data_sources:\n  pg:\n    Postgres:\n      format: json\npipelines:\n  p:\n    data_source: data_sources.pg\n",
+        )
+        .unwrap();
+        let bound = config.bind_pipeline("p");
+        let err = bound.get_pipeline_input_plugin_config().unwrap_err();
+        assert!(err.contains("arrow_ipc"), "{err}");
+        let violations = bound.get_config_dependency_violations();
+        assert!(
+            violations.iter().any(|v| v.contains("arrow_ipc")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn stdin_yaml_mode_line_fails_input_plugin_config() {
+        let config: Config = serde_yaml::from_str(
+            "data_sources:\n  pipe:\n    Stdin:\n      mode: line\n      format: json\npipelines:\n  p:\n    data_source: data_sources.pipe\n",
+        )
+        .unwrap();
+        let bound = config.bind_pipeline("p");
+        let err = bound.get_pipeline_input_plugin_config().unwrap_err();
+        assert!(err.contains("stream") || err.contains("batch"), "{err}");
+        let err = bound.validate_pipeline_for_run("p").unwrap_err();
+        assert!(err.contains("stream") || err.contains("batch"), "{err}");
+    }
+
+    #[test]
+    #[serial]
+    fn kafka_sink_yaml_format_csv_fails_output_plugin_config() {
+        let config: Config = serde_yaml::from_str(
+            "data_sources:\n  pipe:\n    Stdin:\n      format: json\ndata_sinks:\n  k:\n    Kafka:\n      brokers: localhost:9092\n      topic: t\n      format: csv\npipelines:\n  p:\n    data_source: data_sources.pipe\n    data_sink: data_sinks.k\n",
+        )
+        .unwrap();
+        let bound = config.bind_pipeline("p");
+        let err = bound.get_pipeline_output_plugin_config().unwrap_err();
+        assert!(err.contains("Kafka sink format"), "{err}");
+        let err = bound.validate_pipeline_for_run("p").unwrap_err();
+        assert!(err.contains("Kafka sink format"), "{err}");
+        let run_fn = include_str!("configuration.rs")
+            .split("fn validate_pipeline_for_run")
+            .nth(1)
+            .expect("validate_pipeline_for_run")
+            .split("/// This config narrowed")
+            .next()
+            .expect("scoped_to");
+        assert!(run_fn.contains("pipeline_dependency_violations"));
+        assert!(run_fn.contains("whole_config_violations"));
+        assert!(!run_fn.contains("self.validate_pipeline(name)"));
+    }
+
+    #[test]
     fn parse_unresolved_keeps_env_refs_and_resolved_expands_them() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("skippr.yml");
@@ -3493,6 +3688,26 @@ vector_sources:
             Config::getenv("TRANSFORM_BATCH_PARTITION_FIELDS", "NULL_VALUE"),
             "foo"
         );
+        Config::reset_envcache();
+    }
+
+    #[test]
+    #[serial]
+    fn ingest_threads_or_is_the_one_parser() {
+        let previous = std::env::var_os("INGEST_THREADS");
+        Config::reset_envcache();
+        std::env::remove_var("INGEST_THREADS");
+        assert_eq!(Config::ingest_threads_or(7), 7);
+        std::env::set_var("INGEST_THREADS", "4");
+        Config::reset_envcache();
+        assert_eq!(Config::ingest_threads_or(7), 4);
+        std::env::set_var("INGEST_THREADS", "0");
+        Config::reset_envcache();
+        assert_eq!(Config::ingest_threads_or(7), 7);
+        match previous {
+            Some(value) => std::env::set_var("INGEST_THREADS", value),
+            None => std::env::remove_var("INGEST_THREADS"),
+        }
         Config::reset_envcache();
     }
 

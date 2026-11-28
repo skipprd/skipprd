@@ -131,11 +131,8 @@ impl MetricsEnvConfig {
             config_dependency_error_count: config.get_config_dependency_violations().len(),
             data_dir: config.get_pipeline_data_dir(),
             chaos_mode: config.get_pipeline_chaos_mode().to_string(),
-            input_format: match (
-                config.pipeline_type(),
-                config.get_pipeline_input_plugin_config(),
-            ) {
-                (Ok(pipeline), Ok(entry)) => entry.format(pipeline),
+            input_format: match config.get_pipeline_input_plugin_config() {
+                Ok(entry) => entry.input_format().as_str().to_string(),
                 _ => String::from(""),
             },
             output_format: match (

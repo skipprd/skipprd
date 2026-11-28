@@ -85,6 +85,7 @@ pub fn coerce_timestamps_to_microseconds(batch: RecordBatch) -> Result<RecordBat
 async fn serialize_to_parquet_inner(
     mut batches: SendableRecordBatchStream,
     date_field_names: Option<&HashSet<String>>,
+    iceberg_timestamps: bool,
     configured_order_fields: &[String],
 ) -> Result<ParquetBytes, io::Error> {
     let first_batch = match batches.next().await {
@@ -92,11 +93,13 @@ async fn serialize_to_parquet_inner(
         None => return Err(io::Error::other("No rows to write to parquet")),
     };
     let first_batch = match date_field_names {
-        Some(names) => coerce_timestamps_to_microseconds(coerce_timestamp_dates_to_date32(
-            first_batch,
-            names,
-        )?)?,
+        Some(names) => coerce_timestamp_dates_to_date32(first_batch, names)?,
         None => first_batch,
+    };
+    let first_batch = if iceberg_timestamps {
+        coerce_timestamps_to_microseconds(first_batch)?
+    } else {
+        first_batch
     };
     let schema = first_batch.schema();
     let order_fields =
@@ -118,10 +121,13 @@ async fn serialize_to_parquet_inner(
     while let Some(batch) = batches.next().await {
         let batch = batch.map_err(|err| io::Error::other(err.to_string()))?;
         let batch = match date_field_names {
-            Some(names) => {
-                coerce_timestamps_to_microseconds(coerce_timestamp_dates_to_date32(batch, names)?)?
-            }
+            Some(names) => coerce_timestamp_dates_to_date32(batch, names)?,
             None => batch,
+        };
+        let batch = if iceberg_timestamps {
+            coerce_timestamps_to_microseconds(batch)?
+        } else {
+            batch
         };
         let batch =
             skippr_runtime_sdk::converters::parquet_ordering::sort_batch(&batch, &order_fields)?;
@@ -146,7 +152,21 @@ pub async fn serialize_to_parquet(
     batches: SendableRecordBatchStream,
     configured_order_fields: &[String],
 ) -> Result<ParquetBytes, io::Error> {
-    serialize_to_parquet_inner(batches, None, configured_order_fields).await
+    serialize_to_parquet_inner(batches, None, false, configured_order_fields).await
+}
+
+pub async fn serialize_to_parquet_with_date32(
+    batches: SendableRecordBatchStream,
+    date_field_names: &HashSet<String>,
+    configured_order_fields: &[String],
+) -> Result<ParquetBytes, io::Error> {
+    serialize_to_parquet_inner(
+        batches,
+        Some(date_field_names),
+        false,
+        configured_order_fields,
+    )
+    .await
 }
 
 pub async fn serialize_to_parquet_for_iceberg(
@@ -154,7 +174,13 @@ pub async fn serialize_to_parquet_for_iceberg(
     date_field_names: &HashSet<String>,
     configured_order_fields: &[String],
 ) -> Result<ParquetBytes, io::Error> {
-    serialize_to_parquet_inner(batches, Some(date_field_names), configured_order_fields).await
+    serialize_to_parquet_inner(
+        batches,
+        Some(date_field_names),
+        true,
+        configured_order_fields,
+    )
+    .await
 }
 
 #[cfg(test)]

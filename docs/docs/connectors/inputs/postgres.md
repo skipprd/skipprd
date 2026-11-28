@@ -195,15 +195,15 @@ skipprd sync --pipeline app_db --once --log
 | `replication_slot_name` | string | `skippr_slot` | Logical replication slot for CDC. Use a different slot for each pipeline that reads the same database. |
 | `publication_name` | string | `skippr_publication` | Publication that CDC subscribes to. Created `FOR ALL TABLES` if it does not exist. |
 | `cdc_idle_timeout_seconds` | integer | unset | End the change stream after this many seconds without a change. Unset or `0` keeps streaming; with `skipprd sync --once`, Skipprd ends the run once the stream goes idle. |
-| `batch_size_rows` | integer | `10000` | Rows per batch handed to Skipprd. |
-| `query` | string | none | Not supported by this source and ignored. List tables or views in `tables` instead. |
-| `format` | string | `json` | Leave unset. Rows are always sent as JSON. |
+| `batch_size_rows` | integer | `10000` | Rows per snapshot chunk. YAML may lower this; it cannot raise the ceiling. |
+| `query` | string | none | One SQL `SELECT` to run instead of `tables`. Snapshot only; cannot be combined with `tables` or CDC. |
+| `format` | string | `arrow_ipc` | Leave unset, or set `arrow_ipc`. Any other value is rejected. Rows are sent as Arrow IPC. |
 | `batch_size_bytes` | integer | none | Not used by this source. |
 | `batch_size_seconds` | integer | none | Not used by this source. |
 
 ## What gets synced
 
-**Tables.** The tables in `tables`, or every table in the `public` schema when you omit it. Skipprd reads each table with one `SELECT *` and holds the result in memory before writing it, so size the machine for your largest table.
+**Tables.** The tables in `tables`, or every table in the `public` schema when you omit it. Skipprd splits each table into CTID page ranges, streams those ranges in parallel, and checkpoints each range in batches of 10,000 rows so a large table does not sit in memory as one `SELECT *`.
 
 **Table names.** Each source table lands in a destination table named `postgres_<table>`: `orders` becomes `postgres_orders` and `sales.orders` becomes `postgres_sales_orders`. Skipprd lowercases names and replaces any character other than letters, digits, and `_` with `_`.
 
@@ -211,17 +211,21 @@ skipprd sync --pipeline app_db --once --log
 
 | PostgreSQL type | Arrives as |
 |---|---|
-| `text`, `varchar`, `char`, `name`, `citext` | string |
-| `bigint`, `integer` | number |
-| `double precision` | number |
+| `text`, `varchar`, `char`, `name`, `citext`, `uuid`, `json`, `jsonb` | string |
+| `smallint`, `integer`, `bigint` | number |
+| `real`, `double precision` | number |
+| `numeric` | decimal |
 | `boolean` | boolean |
-| Any other type, such as `smallint`, `real`, `numeric`, `date`, `timestamp`, `uuid`, `json`, `jsonb`, `bytea`, arrays | `null` |
+| `date` | date |
+| `timestamp`, `timestamptz` | timestamp |
+| `bytea` | binary |
+| Other types | rejected; the snapshot fails closed |
 
 To keep those columns in a snapshot, point `tables` at a view that casts them to text, for example `CREATE VIEW skippr_orders AS SELECT id, amount::text AS amount, created_at::text AS created_at FROM orders;`.
 
-**Types in change events.** CDC delivers every column value as a string in PostgreSQL's text format (`"42"`, `"2024-05-01 09:30:00+00"`), and SQL `NULL` as `null`. Run `skipprd discover` to infer column types; see [Schema discovery and evolution](/concepts/schema).
+**Types in change events.** CDC uses the same Arrow types as snapshot reads, from PostgreSQL's logical-decoding text values. Run `skipprd discover` to infer column types; see [Schema discovery and evolution](/concepts/schema).
 
-**Incremental behaviour.** In `snapshot` mode, Skipprd records each table as loaded once its rows are durably written; later runs skip it. To reload, run the source under a new pipeline name, which starts with fresh progress. In CDC modes, the snapshot is anchored to the replication slot's position, and changes made during the copy arrive through the stream. Skipprd saves its position after each committed transaction and resumes from there.
+**Incremental behaviour.** In `snapshot` mode, Skipprd records each snapshot chunk as loaded once its rows are durably written; later runs skip those chunks. To reload, run the source under a new pipeline name, which starts with fresh progress. In CDC modes, the snapshot is anchored to the replication slot's position, and changes made during the copy arrive through the stream. Skipprd saves its position after each committed transaction and resumes from there.
 
 **What CDC captures.** Every table in the publication, including tables not listed in `tables`; `tables` only limits the initial snapshot. Inserts and updates carry the new row. Deletes carry the old row as PostgreSQL publishes it: only the key columns, unless the table uses `REPLICA IDENTITY FULL`. Truncates are not captured.
 

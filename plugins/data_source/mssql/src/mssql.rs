@@ -2,19 +2,24 @@ use skippr_runtime_sdk::SkipprConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use futures::TryStreamExt;
 use serde_derive::Deserialize;
-use tiberius::{numeric::Numeric, Client, ColumnData, Config as TiberiusConfig, Row};
+use tiberius::{Client, Config as TiberiusConfig, QueryItem, Row};
 use tokio::net::TcpStream;
 use tokio_util::compat::TokioAsyncWriteCompatExt;
-use tracing::{error, info};
+use tracing::info;
 
+use crate::arrow_rows::MssqlArrowBuilder;
 use crate::helpers::configuration::DataSourcePluginConfig;
 use async_trait::async_trait;
-use skippr_runtime_sdk::plugins::DataSource;
-use skippr_runtime_sdk::progress::OffsetKey;
-use skippr_runtime_sdk::source_compat::{
-    partition_already_closed, submit_payload_batch_groups, IngestBatch, SourceSyncContext,
+use skippr_runtime_sdk::helpers::configuration::runtime_child_config;
+use skippr_runtime_sdk::helpers::snapshot_chunk::{
+    plan_integer_ranges, snapshot_batch_rows, snapshot_range_count, SnapshotChunkId,
 };
+use skippr_runtime_sdk::helpers::sql_ident::quote_mssql_ident;
+use skippr_runtime_sdk::plugins::DataSource;
+use skippr_runtime_sdk::snapshot::submit_snapshot_chunk;
+use skippr_runtime_sdk::source_compat::SourceSyncContext;
 
 #[derive(Debug, Deserialize, SkipprConfig, Clone)]
 pub struct DataSourceMssqlPluginConfig {
@@ -87,20 +92,25 @@ impl DataSourceMssqlPlugin {
 
     async fn get_database_name(
         client: &mut Client<tokio_util::compat::Compat<TcpStream>>,
-    ) -> String {
-        match client.simple_query("SELECT DB_NAME()").await {
-            Ok(stream) => match stream.into_first_result().await {
-                Ok(rows) => {
-                    if let Some(row) = rows.first() {
-                        row.get::<&str, _>(0).unwrap_or("unknown").to_string()
-                    } else {
-                        "unknown".to_string()
-                    }
-                }
-                Err(_) => "unknown".to_string(),
-            },
-            Err(_) => "unknown".to_string(),
-        }
+    ) -> std::io::Result<String> {
+        let stream = client
+            .simple_query("SELECT DB_NAME()")
+            .await
+            .map_err(|err| std::io::Error::other(format!("SELECT DB_NAME() failed: {err}")))?;
+        let rows = stream
+            .into_first_result()
+            .await
+            .map_err(|err| std::io::Error::other(format!("SELECT DB_NAME() rows failed: {err}")))?;
+        let name = rows
+            .first()
+            .and_then(|row| row.get::<&str, _>(0))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                std::io::Error::other(
+                    "MSSQL session has no current database; set DB_NAME() before snapshot",
+                )
+            })?;
+        Ok(name.to_string())
     }
 
     fn sql_string_literal(value: &str) -> String {
@@ -166,140 +176,157 @@ impl DataSourceMssqlPlugin {
         m
     }
 
-    fn seed_table_metadata(namespace: &str, columns: &[MssqlColumnSchema]) {
-        let _ = (namespace, columns);
-    }
-
-    fn format_f64_as_decimal_string(value: f64, scale: u8) -> String {
-        let factor = 10_f64.powi(i32::from(scale));
-        let rounded = (value * factor).round() / factor;
-        format!("{:.prec$}", rounded, prec = usize::from(scale))
-    }
-
-    fn row_to_json(row: &Row, decimal_scales: &HashMap<String, u8>) -> String {
-        let mut map = serde_json::Map::new();
-        for (col, data) in row.cells() {
-            let name = col.name().to_string();
-            let scale = decimal_scales
-                .get(&col.name().to_ascii_lowercase())
-                .copied();
-            let value = Self::column_value_to_json_for_scale(data, scale);
-            map.insert(name, value);
+    async fn integer_pk_predicates(
+        client: &mut Client<tokio_util::compat::Compat<TcpStream>>,
+        schema: &str,
+        table: &str,
+    ) -> Result<Vec<String>, std::io::Error> {
+        let sql = format!(
+            "SELECT c.name, t.name \
+             FROM sys.indexes i \
+             JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+             JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+             JOIN sys.types t ON t.user_type_id = c.user_type_id \
+             JOIN sys.tables tb ON tb.object_id = i.object_id \
+             JOIN sys.schemas s ON s.schema_id = tb.schema_id \
+             WHERE i.is_primary_key = 1 AND s.name = N{} AND tb.name = N{} \
+             ORDER BY ic.key_ordinal",
+            Self::sql_string_literal(schema),
+            Self::sql_string_literal(table)
+        );
+        let stream = client.simple_query(&sql).await.map_err(|err| {
+            std::io::Error::other(format!("MSSQL primary-key discovery failed: {err}"))
+        })?;
+        let rows = stream.into_first_result().await.map_err(|err| {
+            std::io::Error::other(format!("MSSQL primary-key discovery failed: {err}"))
+        })?;
+        if rows.len() != 1 {
+            return Ok(Vec::new());
         }
-        serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_default()
-    }
-
-    fn column_value_to_json_for_scale(
-        data: &ColumnData<'static>,
-        decimal_scale: Option<u8>,
-    ) -> serde_json::Value {
-        match (data, decimal_scale) {
-            (ColumnData::F64(Some(v)), Some(scale)) => {
-                serde_json::Value::String(Self::format_f64_as_decimal_string(*v, scale))
-            }
-            (ColumnData::F32(Some(v)), Some(scale)) => {
-                serde_json::Value::String(Self::format_f64_as_decimal_string(f64::from(*v), scale))
-            }
-            _ => Self::column_value_to_json(data),
+        let name: &str = rows[0].get(0).unwrap_or("");
+        let data_type: &str = rows[0].get(1).unwrap_or("");
+        if !matches!(
+            data_type.to_ascii_lowercase().as_str(),
+            "int" | "bigint" | "smallint" | "tinyint"
+        ) {
+            return Ok(Vec::new());
         }
+        let q_name = quote_mssql_ident(name);
+        let q_table = quote_mssql_ident(&format!("{schema}.{table}"));
+        let bounds_sql = format!(
+            "SELECT CAST(MIN({q_name}) AS BIGINT), CAST(MAX({q_name}) AS BIGINT) FROM {q_table}"
+        );
+        let stream = client.simple_query(&bounds_sql).await.map_err(|err| {
+            std::io::Error::other(format!("MSSQL primary-key bounds failed: {err}"))
+        })?;
+        let rows = stream.into_first_result().await.map_err(|err| {
+            std::io::Error::other(format!("MSSQL primary-key bounds failed: {err}"))
+        })?;
+        let Some(row) = rows.first() else {
+            return Ok(Vec::new());
+        };
+        let min: Option<i64> = row.get(0);
+        let max: Option<i64> = row.get(1);
+        let (Some(min), Some(max)) = (min, max) else {
+            return Ok(Vec::new());
+        };
+        let estimate_sql = format!(
+            "SELECT SUM(ps.row_count) FROM sys.dm_db_partition_stats ps \
+             JOIN sys.tables t ON t.object_id = ps.object_id \
+             JOIN sys.schemas s ON s.schema_id = t.schema_id \
+             WHERE s.name = N{} AND t.name = N{} AND ps.index_id IN (0, 1)",
+            Self::sql_string_literal(schema),
+            Self::sql_string_literal(table)
+        );
+        let estimated = match client.simple_query(&estimate_sql).await {
+            Ok(stream) => stream
+                .into_first_result()
+                .await
+                .ok()
+                .and_then(|rows| rows.first().and_then(|row| row.get::<i64, _>(0)))
+                .unwrap_or(0)
+                .max(0) as u64,
+            Err(_) => 0,
+        };
+        let ranges = snapshot_range_count(estimated);
+        if ranges <= 1 {
+            return Ok(Vec::new());
+        }
+        let planned = plan_integer_ranges(i128::from(min), i128::from(max), ranges);
+        let mut out = Vec::new();
+        for (lo, hi) in planned {
+            match hi {
+                None => out.push(format!("{q_name} >= {lo}")),
+                Some(hi) => out.push(format!("{q_name} >= {lo} AND {q_name} < {hi}")),
+            }
+        }
+        Ok(out)
     }
 
-    fn numeric_to_json(n: Numeric) -> serde_json::Value {
-        serde_json::Value::String(n.to_string())
+    async fn stream_select(
+        client: &mut Client<tokio_util::compat::Compat<TcpStream>>,
+        sql: &str,
+        range: u32,
+        ingest_config: &skippr_runtime_sdk::helpers::configuration::Config,
+        ctx: &dyn SourceSyncContext,
+        namespace: &str,
+        source_uri: &str,
+        decimal_scales: &HashMap<String, u8>,
+        batch_rows: usize,
+    ) -> Result<(), std::io::Error> {
+        let mut stream = client
+            .simple_query(sql)
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        let mut builder: Option<MssqlArrowBuilder> = None;
+        let mut chunk = SnapshotChunkId::first_in_range(range);
+        while let Some(item) = stream
+            .try_next()
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?
+        {
+            match item {
+                QueryItem::Metadata(meta) => {
+                    builder = Some(MssqlArrowBuilder::from_columns(meta.columns())?);
+                }
+                QueryItem::Row(row) => {
+                    let sink = builder.as_mut().ok_or_else(|| {
+                        std::io::Error::other("MSSQL row arrived before result metadata")
+                    })?;
+                    sink.append_row(&row, decimal_scales)?;
+                    if sink.rows() >= batch_rows {
+                        Self::flush_arrow(ingest_config, ctx, namespace, source_uri, chunk, sink)?;
+                        chunk = chunk.next_seq();
+                    }
+                }
+            }
+        }
+        if let Some(sink) = builder.as_mut() {
+            if sink.rows() > 0 {
+                Self::flush_arrow(ingest_config, ctx, namespace, source_uri, chunk, sink)?;
+            }
+        }
+        Ok(())
     }
 
-    fn naive_datetime_to_json_value(datetime: chrono::NaiveDateTime) -> serde_json::Value {
-        serde_json::Value::String(datetime.format("%Y-%m-%dT%H:%M:%S%.f").to_string())
-    }
-
-    fn tds_date_to_chrono(date: tiberius::time::Date) -> chrono::NaiveDate {
-        chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap()
-            + chrono::Duration::days(date.days() as i64)
-    }
-
-    fn tds_time_to_chrono(time: tiberius::time::Time) -> chrono::NaiveTime {
-        let nanos_per_increment = 10_i64.pow(9 - u32::from(time.scale()));
-        chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()
-            + chrono::Duration::nanoseconds(time.increments() as i64 * nanos_per_increment)
-    }
-
-    fn tds_datetime2_to_chrono(datetime: tiberius::time::DateTime2) -> chrono::NaiveDateTime {
-        chrono::NaiveDateTime::new(
-            Self::tds_date_to_chrono(datetime.date()),
-            Self::tds_time_to_chrono(datetime.time()),
+    fn flush_arrow(
+        ingest_config: &skippr_runtime_sdk::helpers::configuration::Config,
+        ctx: &dyn SourceSyncContext,
+        namespace: &str,
+        source_uri: &str,
+        chunk: SnapshotChunkId,
+        builder: &mut MssqlArrowBuilder,
+    ) -> Result<(), std::io::Error> {
+        let batch = builder.finish()?;
+        submit_snapshot_chunk(
+            ctx,
+            ingest_config,
+            namespace.to_string(),
+            chunk,
+            source_uri.to_string(),
+            &batch,
+            None,
         )
-    }
-
-    fn tds_legacy_datetime_to_chrono(days: i64, seconds_fragments: i64) -> chrono::NaiveDateTime {
-        let date =
-            chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap() + chrono::Duration::days(days);
-        let time = chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()
-            + chrono::Duration::nanoseconds(seconds_fragments * 1_000_000_000 / 300);
-        chrono::NaiveDateTime::new(date, time)
-    }
-
-    fn tds_smalldatetime_to_chrono(days: i64, minute_fragments: i64) -> chrono::NaiveDateTime {
-        let date =
-            chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap() + chrono::Duration::days(days);
-        let time = chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()
-            + chrono::Duration::minutes(minute_fragments);
-        chrono::NaiveDateTime::new(date, time)
-    }
-
-    fn column_value_to_json(data: &ColumnData<'static>) -> serde_json::Value {
-        match data {
-            ColumnData::U8(v) => v.map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
-            ColumnData::I16(v) => v.map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
-            ColumnData::I32(v) => v.map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
-            ColumnData::I64(v) => v.map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
-            ColumnData::F32(v) => v.map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
-            ColumnData::F64(v) => v.map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
-            ColumnData::Bit(v) => v.map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
-            ColumnData::String(v) => v
-                .as_ref()
-                .map_or(serde_json::Value::Null, |v| serde_json::json!(v.as_ref())),
-            ColumnData::Guid(v) => v.map_or(serde_json::Value::Null, |v| {
-                serde_json::Value::String(v.to_string())
-            }),
-            ColumnData::Binary(v) => v
-                .as_ref()
-                .map_or(serde_json::Value::Null, |v| serde_json::json!(v.as_ref())),
-            ColumnData::Numeric(v) => v.map_or(serde_json::Value::Null, Self::numeric_to_json),
-            ColumnData::Xml(v) => v.as_ref().map_or(serde_json::Value::Null, |v| {
-                serde_json::Value::String(v.as_ref().to_string())
-            }),
-            ColumnData::DateTime(v) => v.map_or(serde_json::Value::Null, |v| {
-                Self::naive_datetime_to_json_value(Self::tds_legacy_datetime_to_chrono(
-                    i64::from(v.days()),
-                    i64::from(v.seconds_fragments()),
-                ))
-            }),
-            ColumnData::SmallDateTime(v) => v.map_or(serde_json::Value::Null, |v| {
-                Self::naive_datetime_to_json_value(Self::tds_smalldatetime_to_chrono(
-                    i64::from(v.days()),
-                    i64::from(v.seconds_fragments()),
-                ))
-            }),
-            ColumnData::Time(v) => v.map_or(serde_json::Value::Null, |v| {
-                serde_json::Value::String(Self::tds_time_to_chrono(v).to_string())
-            }),
-            ColumnData::Date(v) => v.map_or(serde_json::Value::Null, |v| {
-                serde_json::Value::String(Self::tds_date_to_chrono(v).to_string())
-            }),
-            ColumnData::DateTime2(v) => v.map_or(serde_json::Value::Null, |v| {
-                Self::naive_datetime_to_json_value(Self::tds_datetime2_to_chrono(v))
-            }),
-            ColumnData::DateTimeOffset(v) => v.map_or(serde_json::Value::Null, |v| {
-                let offset = chrono::FixedOffset::east_opt(i32::from(v.offset()) * 60).unwrap();
-                let datetime = Self::tds_datetime2_to_chrono(v.datetime2());
-                serde_json::Value::String(
-                    chrono::DateTime::<chrono::FixedOffset>::from_naive_utc_and_offset(
-                        datetime, offset,
-                    )
-                    .to_rfc3339(),
-                )
-            }),
-        }
     }
 
     pub async fn run_sync(
@@ -308,32 +335,38 @@ impl DataSourceMssqlPlugin {
     ) -> Result<(), std::io::Error> {
         info!("MSSQL input plugin starting sync");
 
-        let mut client = match Self::connect(&self.config).await {
-            Ok(c) => c,
-            Err(e) => {
-                error!("Failed to connect to MSSQL: {}", e);
-                return Ok(());
-            }
-        };
+        let mut client = Self::connect(&self.config)
+            .await
+            .map_err(|err| std::io::Error::other(format!("Failed to connect to MSSQL: {err}")))?;
 
-        let db_name = Self::get_database_name(&mut client).await;
+        let db_name = Self::get_database_name(&mut client).await?;
 
         let tables = match &self.config.tables {
             Some(t) => t.clone(),
-            None => match Self::discover_tables(&mut client).await {
-                Ok(t) => {
-                    info!("Discovered {} tables from MSSQL", t.len());
-                    t
-                }
-                Err(e) => {
-                    error!("Failed to discover MSSQL tables: {}", e);
-                    return Ok(());
-                }
-            },
+            None => {
+                let discovered = Self::discover_tables(&mut client).await.map_err(|err| {
+                    std::io::Error::other(format!("Failed to discover MSSQL tables: {err}"))
+                })?;
+                info!("Discovered {} tables from MSSQL", discovered.len());
+                discovered
+            }
         };
 
-        let batch_size = self.config.batch_size_rows.unwrap_or(10_000);
-
+        let ingest_config = runtime_child_config();
+        let batch_rows = snapshot_batch_rows(self.config.batch_size_rows);
+        {
+            let stream = client
+                .simple_query("SET TRANSACTION ISOLATION LEVEL SNAPSHOT; BEGIN TRANSACTION;")
+                .await
+                .map_err(|err| {
+                    std::io::Error::other(format!(
+                        "MSSQL SET TRANSACTION ISOLATION LEVEL SNAPSHOT failed: {err}"
+                    ))
+                })?;
+            stream.into_first_result().await.map_err(|err| {
+                std::io::Error::other(format!("MSSQL BEGIN TRANSACTION SNAPSHOT failed: {err}"))
+            })?;
+        }
         for table_fq in &tables {
             let parts: Vec<&str> = table_fq.splitn(2, '.').collect();
             let (schema, table) = if parts.len() == 2 {
@@ -343,77 +376,72 @@ impl DataSourceMssqlPlugin {
             };
 
             let namespace = format!("mssql.{}.{}.{}", db_name, schema, table);
-            let offset_key = OffsetKey {
-                namespace: format!("mssql:{}.{}.{}", db_name, schema, table),
-                partition: table_fq.clone(),
-            };
-
-            if partition_already_closed(ctx.as_ref(), &offset_key)? {
-                info!("Skipping already-ingested table: {}", table_fq);
-                continue;
-            }
-
             info!("Ingesting table: {} -> namespace: {}", table_fq, namespace);
 
-            let query_sql = format!("SELECT * FROM [{}].[{}]", schema, table);
-            let decimal_scales = match Self::table_columns(&mut client, schema, table).await {
-                Ok(columns) => {
-                    Self::seed_table_metadata(table, &columns);
-                    Self::catalog_decimal_scales(&columns)
-                }
-                Err(e) => {
-                    error!("Failed to read schema for {}: {}", table_fq, e);
-                    HashMap::new()
-                }
-            };
-
-            let stream = match client.simple_query(&query_sql).await {
-                Ok(s) => s,
-                Err(e) => {
-                    error!("Failed to query table {}: {}", table_fq, e);
-                    continue;
-                }
-            };
-
-            let rows: Vec<Row> = match stream.into_first_result().await {
-                Ok(r) => r,
-                Err(e) => {
-                    error!("Failed to read results for {}: {}", table_fq, e);
-                    continue;
-                }
-            };
-
-            info!("Read {} rows from {}", rows.len(), table_fq);
-
-            let mut current_batch: Vec<IngestBatch> = Vec::new();
-            let mut batch_groups: Vec<Vec<IngestBatch>> = Vec::new();
-
-            for row in &rows {
-                let json_str = Self::row_to_json(row, &decimal_scales);
-                let bytes = json_str.len();
-
-                current_batch.push(IngestBatch {
-                    offset_key: offset_key.clone(),
-                    data: json_str.into(),
-                    bytes,
-                    offset_pos: None,
-                    source_uri: format!("mssql://{}/{}", db_name, table_fq),
-                    namespace: Some(table.to_string()),
-                    cdc_rows: None,
-                });
-
-                if current_batch.len() >= batch_size {
-                    batch_groups.push(std::mem::take(&mut current_batch));
+            let columns = Self::table_columns(&mut client, schema, table)
+                .await
+                .map_err(|err| {
+                    std::io::Error::other(format!("Failed to read schema for {table_fq}: {err}"))
+                })?;
+            let decimal_scales = Self::catalog_decimal_scales(&columns);
+            let predicates = Self::integer_pk_predicates(&mut client, schema, table).await?;
+            let source_uri = format!("mssql://{}/{}", db_name, table_fq);
+            if predicates.is_empty() {
+                let query_sql = format!(
+                    "SELECT * FROM {}",
+                    quote_mssql_ident(&format!("{schema}.{table}"))
+                );
+                Self::stream_select(
+                    &mut client,
+                    &query_sql,
+                    0,
+                    &ingest_config,
+                    ctx.as_ref(),
+                    &namespace,
+                    &source_uri,
+                    &decimal_scales,
+                    batch_rows,
+                )
+                .await
+                .map_err(|err| {
+                    std::io::Error::other(format!("Failed to query table {table_fq}: {err}"))
+                })?;
+            } else {
+                for (range, pred) in predicates.into_iter().enumerate() {
+                    let query_sql = format!(
+                        "SELECT * FROM {} WHERE {}",
+                        quote_mssql_ident(&format!("{schema}.{table}")),
+                        pred
+                    );
+                    Self::stream_select(
+                        &mut client,
+                        &query_sql,
+                        range as u32,
+                        &ingest_config,
+                        ctx.as_ref(),
+                        &namespace,
+                        &source_uri,
+                        &decimal_scales,
+                        batch_rows,
+                    )
+                    .await
+                    .map_err(|err| {
+                        std::io::Error::other(format!("Failed to query table {table_fq}: {err}"))
+                    })?;
                 }
             }
+        }
 
-            if !current_batch.is_empty() {
-                batch_groups.push(current_batch);
-            }
-
-            if !batch_groups.is_empty() {
-                submit_payload_batch_groups(ctx.as_ref(), batch_groups)?;
-            }
+        {
+            let stream = client
+                .simple_query("COMMIT TRANSACTION;")
+                .await
+                .map_err(|err| {
+                    std::io::Error::other(format!("MSSQL COMMIT TRANSACTION failed: {err}"))
+                })?;
+            stream.into_first_result().await.map_err(|err| {
+                std::io::Error::other(format!("MSSQL COMMIT TRANSACTION rows failed: {err}"))
+            })?;
         }
 
         info!("MSSQL input plugin sync complete");
@@ -436,40 +464,36 @@ impl DataSource for DataSourceMssqlPlugin {
 mod tests {
     use super::*;
 
-    fn tds_days_since_year_one(date: chrono::NaiveDate) -> u32 {
-        date.signed_duration_since(chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap())
-            .num_days() as u32
+    #[test]
+    fn integer_pk_bounds_cast_to_bigint() {
+        let prod = include_str!("mssql.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(prod.contains("CAST(MIN({q_name}) AS BIGINT)"));
+        assert!(prod.contains("CAST(MAX({q_name}) AS BIGINT)"));
+        assert!(!prod.contains("s.name = N'{schema}'"));
     }
 
     #[test]
-    fn numeric_to_json_preserves_decimal_value() {
-        let value = DataSourceMssqlPlugin::numeric_to_json(Numeric::new_with_scale(12050, 2));
-
-        assert_eq!(value, serde_json::json!("120.50"));
+    fn snapshot_uses_one_consistent_transaction() {
+        let prod = include_str!("mssql.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(prod.contains("SET TRANSACTION ISOLATION LEVEL SNAPSHOT"));
+        assert!(prod.contains("BEGIN TRANSACTION"));
+        assert!(prod.contains("COMMIT TRANSACTION"));
+        assert!(!prod.contains("JoinSet"));
+        assert!(!prod.contains("SNAPSHOT_RANGE_PARALLELISM"));
     }
 
     #[test]
-    fn column_value_to_json_preserves_datetime2_value() {
-        let date = chrono::NaiveDate::from_ymd_opt(2025, 1, 3).unwrap();
-        let time_increments = (9 * 60 * 60 + 15 * 60) * 10_000_000;
-        let datetime = tiberius::time::DateTime2::new(
-            tiberius::time::Date::new(tds_days_since_year_one(date)),
-            tiberius::time::Time::new(time_increments, 7),
-        );
-
-        let value =
-            DataSourceMssqlPlugin::column_value_to_json(&ColumnData::DateTime2(Some(datetime)));
-
-        assert_eq!(value, serde_json::json!("2025-01-03T09:15:00"));
-    }
-
-    #[test]
-    fn column_value_to_json_preserves_decimal_value() {
-        let value = DataSourceMssqlPlugin::column_value_to_json(&ColumnData::Numeric(Some(
-            Numeric::new_with_scale(12050, 2),
-        )));
-
-        assert_eq!(value, serde_json::json!("120.50"));
+    fn snapshot_database_name_does_not_invent_unknown() {
+        let src = include_str!("mssql.rs");
+        let prod = src.split("#[cfg(test)]").next().expect("production source");
+        assert!(!prod.contains("\"unknown\""));
+        assert!(prod.contains("set DB_NAME() before snapshot"));
     }
 
     #[test]
@@ -515,32 +539,6 @@ mod tests {
         assert_eq!(m.get("name"), None);
     }
 
-    #[test]
-    fn formats_float_wire_values_with_catalog_scale() {
-        assert_eq!(
-            DataSourceMssqlPlugin::format_f64_as_decimal_string(50.0, 2),
-            "50.00"
-        );
-        assert_eq!(
-            DataSourceMssqlPlugin::format_f64_as_decimal_string(120.5, 2),
-            "120.50"
-        );
-        assert_eq!(
-            DataSourceMssqlPlugin::column_value_to_json_for_scale(
-                &ColumnData::F64(Some(50.0)),
-                Some(2)
-            ),
-            serde_json::json!("50.00")
-        );
-        assert_eq!(
-            DataSourceMssqlPlugin::column_value_to_json_for_scale(
-                &ColumnData::Numeric(Some(Numeric::new_with_scale(5000, 2))),
-                Some(2)
-            ),
-            serde_json::json!("50.00")
-        );
-    }
-
     #[cfg(feature = "mssql_integration")]
     #[tokio::test]
     async fn feature_decodes_seeded_mssql_dates_and_prices() {
@@ -557,7 +555,7 @@ mod tests {
             batch_size_seconds: None,
         };
         let mut client = DataSourceMssqlPlugin::connect(&config).await.unwrap();
-        let stream = client
+        let mut stream = client
             .simple_query(
                 "SELECT o.order_id, o.total_amount, o.placed_at, i.unit_price \
                  FROM dbo.orders o \
@@ -566,15 +564,62 @@ mod tests {
             )
             .await
             .unwrap();
-        let rows: Vec<Row> = stream.into_first_result().await.unwrap();
-        let row = rows.first().expect("seeded MSSQL row should exist");
-        let value: serde_json::Value =
-            serde_json::from_str(&DataSourceMssqlPlugin::row_to_json(row, &HashMap::new()))
-                .unwrap();
-
-        assert_eq!(value["order_id"], serde_json::json!("o1"));
-        assert_eq!(value["total_amount"], serde_json::json!("120.50"));
-        assert_eq!(value["unit_price"], serde_json::json!("50.00"));
-        assert_eq!(value["placed_at"], serde_json::json!("2025-01-03T09:15:00"));
+        let mut builder: Option<MssqlArrowBuilder> = None;
+        let mut scales = HashMap::new();
+        scales.insert("total_amount".into(), 2u8);
+        scales.insert("unit_price".into(), 2u8);
+        while let Some(item) = stream.try_next().await.unwrap() {
+            match item {
+                QueryItem::Metadata(meta) => {
+                    builder = Some(MssqlArrowBuilder::from_columns(meta.columns()).unwrap());
+                }
+                QueryItem::Row(row) => {
+                    builder
+                        .as_mut()
+                        .expect("metadata")
+                        .append_row(&row, &scales)
+                        .unwrap();
+                }
+            }
+        }
+        let batch = builder
+            .as_mut()
+            .expect("seeded MSSQL row should exist")
+            .finish()
+            .unwrap();
+        let order_id = batch.schema().index_of("order_id").unwrap();
+        let total = batch.schema().index_of("total_amount").unwrap();
+        let price = batch.schema().index_of("unit_price").unwrap();
+        let placed = batch.schema().index_of("placed_at").unwrap();
+        let ids = batch
+            .column(order_id)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .unwrap();
+        assert_eq!(ids.value(0), "o1");
+        let totals = batch
+            .column(total)
+            .as_any()
+            .downcast_ref::<arrow::array::Decimal128Array>()
+            .unwrap();
+        assert_eq!(totals.value(0), 120_500_000_000);
+        let prices = batch
+            .column(price)
+            .as_any()
+            .downcast_ref::<arrow::array::Decimal128Array>()
+            .unwrap();
+        assert_eq!(prices.value(0), 50_000_000_000);
+        let placed_at = batch
+            .column(placed)
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMillisecondArray>()
+            .unwrap();
+        let expected = chrono::NaiveDate::from_ymd_opt(2025, 1, 3)
+            .unwrap()
+            .and_hms_opt(9, 15, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        assert_eq!(placed_at.value(0), expected);
     }
 }

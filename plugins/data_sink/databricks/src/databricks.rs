@@ -606,13 +606,7 @@ impl DataSinkDatabricksPlugin {
         };
         use skippr_runtime_sdk::metrics::counters;
 
-        let contract = match ctx.contract.as_ref() {
-            Some(c) if !c.business_key_columns.is_empty() => c,
-            _ => {
-                info!(target: "databricks", "CDC context without contract or business keys; falling back to append");
-                return self.sync_append(stream, filename).await;
-            }
-        };
+        let contract = ctx.require_contract()?;
 
         let namespace = BufferChunker::decode_file_namespace(&filename);
         let col_defs = self.batch_columns(&namespace, &stream.schema()).await?;

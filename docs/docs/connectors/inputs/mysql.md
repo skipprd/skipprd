@@ -163,21 +163,22 @@ skipprd sync --pipeline shop_db --once --log
 | `cdc_mode` | `snapshot`, `snapshot_then_cdc`, or `cdc_only` | `snapshot` | How to read. See the introduction above. |
 | `server_id` | integer | `1` | Replica ID Skipprd uses when it reads the binlog. Must be unique in your replication topology. |
 | `cdc_idle_timeout_seconds` | integer | unset | End the binlog stream after this many seconds without an event. Unset or `0` keeps streaming; with `skipprd sync --once`, Skipprd ends the run once the stream goes idle. |
-| `format` | string | `json` | Leave unset. Rows are always sent as JSON. |
-| `batch_size_bytes` | integer | none | Not used by this source. Rows are sent in batches of 10,000. |
+| `format` | string | `arrow_ipc` | Leave unset, or set `arrow_ipc`. Any other value is rejected. Rows are sent as Arrow IPC. |
+| `batch_size_rows` | integer | `10000` | Rows per snapshot chunk. YAML may lower this; it cannot raise the ceiling. |
+| `batch_size_bytes` | integer | none | Not used by this source. |
 | `batch_size_seconds` | integer | none | Not used by this source. |
 
 ## What gets synced
 
-**Tables.** The tables in `tables`, or every base table visible to the user when you omit it. Skipprd reads each table with one `SELECT *` and holds the result in memory before writing it, so size the machine for your largest table.
+**Tables.** The tables in `tables`, or every base table visible to the user when you omit it. Skipprd streams each table in batches of 10,000 rows and, when the table has a single integer primary key, splits that key into ranges scanned on one connection inside `START TRANSACTION WITH CONSISTENT SNAPSHOT`. A large table does not sit in memory as one `SELECT *`.
 
 **Table names.** Each source table lands in a destination table named after the table alone: `shop.customers` becomes `customers`. Skipprd lowercases names and replaces characters other than letters, digits, and `_` with `_`. Tables with the same name in different databases land in the same destination table, so list tables from one database per pipeline.
 
-**Types.** Snapshot reads use MySQL's text protocol, so every value arrives as a string, for example `"42"` or `"2024-05-01 09:30:00"`. Change events carry typed values: integers and floating-point numbers as numbers, and dates and times as strings like `"2024-05-01 09:30:00.000000"`. Binary values are read as UTF-8 text, so bytes that are not valid UTF-8 are not preserved exactly. Run `skipprd discover` to infer column types; see [Schema discovery and evolution](/concepts/schema).
+**Types.** Snapshot rows are sent as Arrow IPC from MySQL's typed wire values: integers, floats, decimals, dates, timestamps, binary, and text. Change events use Arrow IPC built from the binlog row image. Run `skipprd discover` to infer column types; see [Schema discovery and evolution](/concepts/schema).
 
-**Incremental behaviour.** In `snapshot` mode, Skipprd records each table as loaded once its rows are durably written; later runs skip it. To reload, run the source under a new pipeline name, which starts with fresh progress. In CDC modes, Skipprd captures the binlog position before the copy, so changes made during the copy arrive through the stream. It saves its position after each event and resumes from there.
+**Incremental behaviour.** In `snapshot` mode, Skipprd records each snapshot chunk as loaded once its rows are durably written; later runs skip those chunks. To reload, run the source under a new pipeline name, which starts with fresh progress. In CDC modes, Skipprd captures the binlog position before the copy, so changes made during the copy arrive through the stream. It saves its position after each event and resumes from there.
 
-**What CDC captures.** Row inserts, updates, and deletes for every table written to the binlog, not only the tables in `tables`; `tables` only limits the initial snapshot. Skipprd loads column names when each sync run starts. After an `ALTER TABLE`, restart the sync so new columns are named correctly; until then they arrive as `col_<position>`.
+**What CDC captures.** Row inserts, updates, and deletes for every table written to the binlog, not only the tables in `tables`; `tables` only limits the initial snapshot. Skipprd loads column names when each sync run starts. After an `ALTER TABLE`, restart the sync so new columns are named correctly; a missing table map fails closed.
 
 **Deletes.** Only CDC modes capture deletes. A delete carries the row as it was before deletion. Whether it removes the destination row depends on the destination and your pipeline's CDC settings; see [Change data capture](/cdc/) and [CDC guarantees](/cdc/guarantees).
 

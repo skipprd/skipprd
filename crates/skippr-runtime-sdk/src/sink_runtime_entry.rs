@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io::{self, Cursor};
 use std::pin::Pin;
@@ -8,6 +8,9 @@ use std::task::{Context, Poll};
 use arrow::ipc::reader::StreamReader;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::SchemaRef;
+use datafusion::error::DataFusionError;
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::RecordBatchStream;
 use skippr_core::helpers::logging::init_logging;
 use skippr_core::plugins::{
     DataSink, HasSinkSpec, RecordBatchChunk, SinkCallResult, SinkPreflightOutcome, SinkWriteOutcome,
@@ -29,8 +32,8 @@ use crate::protocol::{
     SinkChunk, SinkRunRequest, RUNTIME_PROTOCOL_VERSION, SKIPPR_RUNTIME_CONTROL_ADDR_ENV,
     SKIPPR_RUNTIME_DATA_ADDR_ENV, SKIPPR_RUNTIME_SESSION_TOKEN_ENV,
 };
-use crate::sdk::decode_record_batch_stream;
 use crate::sink_idempotency::ObjectWriteManifest;
+use crate::snapshot::ArrowIpcDecoder;
 use crate::wire::{read_frame_or_eof, write_frame};
 use futures::Stream;
 use skippr_core::plugins::GroupedBatchReader;
@@ -242,6 +245,23 @@ async fn run_sink_data_demux(mut reader: OwnedReadHalf, router: SinkDataRouter) 
     }
 }
 
+fn validate_sink_chunk_sequence(
+    request_id: u64,
+    expected_index: u32,
+    chunk: &SinkChunk,
+) -> io::Result<()> {
+    if chunk.request_id != request_id || chunk.chunk_index != expected_index {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "sink chunk mismatch for request {}: got request {} chunk {}, expected chunk {}",
+                request_id, chunk.request_id, chunk.chunk_index, expected_index
+            ),
+        ));
+    }
+    chunk.validate_bound().map_err(io::Error::other)
+}
+
 async fn read_sink_payload_channel(
     receiver: &mut mpsc::Receiver<HostDataFrame>,
     request_id: u64,
@@ -256,23 +276,11 @@ async fn read_sink_payload_channel(
             ))
         })?;
         match frame {
-            HostDataFrame::SinkChunk(chunk) if chunk.chunk_index == chunks.len() as u32 => {
-                debug_assert_eq!(chunk.request_id, request_id);
-                chunk.validate_bound().map_err(io::Error::other)?;
+            HostDataFrame::SinkChunk(chunk) => {
+                validate_sink_chunk_sequence(request_id, chunks.len() as u32, &chunk)?;
                 rows = rows.saturating_add(chunk.rows);
                 bytes = bytes.saturating_add(chunk.arrow_stream_bytes.len() as u64);
                 chunks.push(chunk);
-            }
-            HostDataFrame::SinkChunk(chunk) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "sink chunk mismatch for request {}: got chunk {}, expected chunk {}",
-                        request_id,
-                        chunk.chunk_index,
-                        chunks.len()
-                    ),
-                ));
             }
             HostDataFrame::FinishSink(finish) => {
                 debug_assert_eq!(finish.request_id, request_id);
@@ -317,6 +325,202 @@ struct RuntimeGroupedPayloadProgress {
     rows: u64,
     bytes: u64,
     finished: bool,
+}
+
+fn lock_full_stream_progress(
+    progress: &StdMutex<RuntimeGroupedPayloadProgress>,
+) -> io::Result<std::sync::MutexGuard<'_, RuntimeGroupedPayloadProgress>> {
+    progress
+        .lock()
+        .map_err(|_| io::Error::other("runtime full-stream sink progress lock poisoned"))
+}
+
+fn copy_full_stream_progress(
+    progress: &StdMutex<RuntimeGroupedPayloadProgress>,
+) -> io::Result<RuntimeGroupedPayloadProgress> {
+    lock_full_stream_progress(progress).map(|guard| *guard)
+}
+
+struct RuntimeFullStream {
+    request_id: u64,
+    schema: SchemaRef,
+    receiver: mpsc::Receiver<HostDataFrame>,
+    decoder: ArrowIpcDecoder,
+    pending: VecDeque<RecordBatch>,
+    progress: Arc<StdMutex<RuntimeGroupedPayloadProgress>>,
+    terminal: bool,
+}
+
+impl RuntimeFullStream {
+    async fn start(
+        mut receiver: mpsc::Receiver<HostDataFrame>,
+        request_id: u64,
+    ) -> io::Result<(
+        SendableRecordBatchStream,
+        Arc<StdMutex<RuntimeGroupedPayloadProgress>>,
+    )> {
+        let mut decoder = ArrowIpcDecoder::new();
+        let mut pending = VecDeque::new();
+        let progress = Arc::new(StdMutex::new(RuntimeGroupedPayloadProgress::default()));
+        loop {
+            let frame = receiver.recv().await.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "runtime host closed full-stream sink data channel before FinishSink for request {request_id}"
+                    ),
+                )
+            })?;
+            match frame {
+                HostDataFrame::SinkChunk(chunk) => {
+                    Self::ingest_chunk(&mut decoder, &progress, request_id, chunk, &mut pending)?;
+                    if let Some(batch) = pending.pop_front() {
+                        let schema = batch.schema();
+                        pending.push_front(batch);
+                        let stream = Self {
+                            request_id,
+                            schema: Arc::clone(&schema),
+                            receiver,
+                            decoder,
+                            pending,
+                            progress: Arc::clone(&progress),
+                            terminal: false,
+                        };
+                        return Ok((Box::pin(stream), progress));
+                    }
+                }
+                HostDataFrame::FinishSink(finish) => {
+                    decoder.finish()?;
+                    Self::finish_progress(&progress, request_id, finish)?;
+                    let schema = Arc::new(arrow_schema::Schema::empty());
+                    let stream = Self {
+                        request_id,
+                        schema,
+                        receiver,
+                        decoder,
+                        pending,
+                        progress: Arc::clone(&progress),
+                        terminal: true,
+                    };
+                    return Ok((Box::pin(stream), progress));
+                }
+            }
+        }
+    }
+
+    fn ingest_chunk(
+        decoder: &mut ArrowIpcDecoder,
+        progress: &Arc<StdMutex<RuntimeGroupedPayloadProgress>>,
+        request_id: u64,
+        chunk: SinkChunk,
+        pending: &mut VecDeque<RecordBatch>,
+    ) -> io::Result<()> {
+        let mut snapshot = lock_full_stream_progress(progress)?;
+        validate_sink_chunk_sequence(request_id, snapshot.chunks, &chunk)?;
+        snapshot.chunks = snapshot.chunks.saturating_add(1);
+        snapshot.rows = snapshot.rows.saturating_add(chunk.rows);
+        snapshot.bytes = snapshot
+            .bytes
+            .saturating_add(chunk.arrow_stream_bytes.len() as u64);
+        drop(snapshot);
+        let batches = decoder.push(&chunk.arrow_stream_bytes)?;
+        pending.extend(batches);
+        Ok(())
+    }
+
+    fn finish_progress(
+        progress: &Arc<StdMutex<RuntimeGroupedPayloadProgress>>,
+        request_id: u64,
+        finish: crate::protocol::FinishSink,
+    ) -> io::Result<()> {
+        let mut snapshot = lock_full_stream_progress(progress)?;
+        if finish.request_id != request_id
+            || finish.chunks != snapshot.chunks
+            || finish.rows != snapshot.rows
+            || finish.bytes != snapshot.bytes
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("FinishSink totals mismatch for full-stream request {request_id}"),
+            ));
+        }
+        snapshot.finished = true;
+        Ok(())
+    }
+
+    fn fail(&mut self, err: io::Error) -> Poll<Option<Result<RecordBatch, DataFusionError>>> {
+        self.terminal = true;
+        self.pending.clear();
+        Poll::Ready(Some(Err(DataFusionError::Execution(err.to_string()))))
+    }
+}
+
+impl Stream for RuntimeFullStream {
+    type Item = Result<RecordBatch, DataFusionError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            if self.terminal {
+                return Poll::Ready(None);
+            }
+            if let Some(batch) = self.pending.pop_front() {
+                return Poll::Ready(Some(Ok(batch)));
+            }
+            let finished = match copy_full_stream_progress(&self.progress) {
+                Ok(snapshot) => snapshot.finished,
+                Err(err) => return self.fail(err),
+            };
+            if finished {
+                self.terminal = true;
+                return Poll::Ready(None);
+            }
+            let frame = match self.receiver.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    let request_id = self.request_id;
+                    return self.fail(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "runtime host closed full-stream sink data channel before FinishSink for request {request_id}"
+                        ),
+                    ));
+                }
+                Poll::Ready(Some(frame)) => frame,
+            };
+            match frame {
+                HostDataFrame::SinkChunk(chunk) => {
+                    let request_id = self.request_id;
+                    let ingest = {
+                        let RuntimeFullStream {
+                            decoder,
+                            progress,
+                            pending,
+                            ..
+                        } = &mut *self;
+                        Self::ingest_chunk(decoder, progress, request_id, chunk, pending)
+                    };
+                    if let Err(err) = ingest {
+                        return self.fail(err);
+                    }
+                }
+                HostDataFrame::FinishSink(finish) => {
+                    if let Err(err) = self.decoder.finish() {
+                        return self.fail(err);
+                    }
+                    let request_id = self.request_id;
+                    if let Err(err) = Self::finish_progress(&self.progress, request_id, finish) {
+                        return self.fail(err);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl RecordBatchStream for RuntimeFullStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
 }
 
 struct DecodedRuntimeSinkChunk {
@@ -973,7 +1177,7 @@ async fn run_multiplexed_sink_session<P>(
     prepare: PrepareSink,
     primary_plugin: Option<Arc<P>>,
     deadletter_plugin: Option<Arc<P>>,
-    mut data_receiver: mpsc::Receiver<HostDataFrame>,
+    data_receiver: mpsc::Receiver<HostDataFrame>,
     control_writer: ControlWriter,
     _global_apply_guard: tokio::sync::OwnedRwLockReadGuard<()>,
     _namespace_apply_guard: tokio::sync::OwnedRwLockReadGuard<()>,
@@ -1023,23 +1227,22 @@ where
         };
     let (mut call_result, payload_rows, payload_bytes) = match request.payload_mode {
         RuntimeSinkPayloadMode::FullStream => {
-            // FullStream is one Arrow IPC stream split only for transport. Its
-            // framing is reassembled before decode; compaction uses the bounded
-            // GroupedChunks path below.
-            let payload = read_sink_payload_channel(&mut data_receiver, request.request_id).await?;
-            let arrow_stream_bytes = payload
-                .chunks
-                .iter()
-                .flat_map(|chunk| chunk.arrow_stream_bytes.iter().copied())
-                .collect();
-            let result = run_sink_request(
-                request.clone(),
-                arrow_stream_bytes,
-                &primary_plugin,
-                &deadletter_plugin,
-            )
-            .await?;
-            (result, payload.rows, payload.bytes)
+            let (stream, progress) =
+                RuntimeFullStream::start(data_receiver, request.request_id).await?;
+            let result =
+                run_sink_request(request.clone(), stream, &primary_plugin, &deadletter_plugin)
+                    .await?;
+            let progress = copy_full_stream_progress(&progress)?;
+            if !progress.finished {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "runtime host closed full-stream sink data channel before FinishSink for request {}",
+                        request.request_id
+                    ),
+                ));
+            }
+            (result, progress.rows, progress.bytes)
         }
         RuntimeSinkPayloadMode::GroupedChunks => {
             let (result, progress) = run_grouped_sink_request(
@@ -1052,6 +1255,7 @@ where
             (result, progress.rows, progress.bytes)
         }
         RuntimeSinkPayloadMode::RawBytes => {
+            let mut data_receiver = data_receiver;
             let payload = read_sink_payload_channel(&mut data_receiver, request.request_id).await?;
             let body = payload
                 .chunks
@@ -1240,6 +1444,7 @@ fn sink_write_context(request: &SinkRunRequest) -> skippr_core::plugins::SinkWri
         schema_fingerprint: request.schema_fingerprint.clone(),
         cdc_ctx: request.cdc_ctx.as_ref(),
         source_contract: request.source_contract.as_ref(),
+        sync_phase: request.sync_phase,
     }
 }
 
@@ -1348,7 +1553,7 @@ where
 
 async fn run_sink_request<P>(
     request: SinkRunRequest,
-    arrow_stream_bytes: Vec<u8>,
+    stream: SendableRecordBatchStream,
     primary_plugin: &Option<Arc<P>>,
     deadletter_plugin: &Option<Arc<P>>,
 ) -> io::Result<SinkCallResult>
@@ -1362,7 +1567,6 @@ where
     let plugin = plugin_slot
         .as_ref()
         .ok_or_else(|| io::Error::other("runtime sink binding was not installed"))?;
-    let stream = decode_record_batch_stream(arrow_stream_bytes)?;
     let SinkRunRequest {
         filename,
         compaction_id,
@@ -1372,6 +1576,7 @@ where
         schema_fingerprint,
         cdc_ctx,
         source_contract,
+        sync_phase,
         ..
     } = request;
     let ctx = skippr_core::plugins::SinkWriteContext {
@@ -1383,6 +1588,7 @@ where
         schema_fingerprint,
         cdc_ctx: cdc_ctx.as_ref(),
         source_contract: source_contract.as_ref(),
+        sync_phase,
     };
     ctx.validate_grouped::<<P::Spec as skippr_core::plugins::SinkSpec>::WriteSupport>()
         .map_err(|err| io::Error::new(io::ErrorKind::Unsupported, err))?;
@@ -1425,6 +1631,7 @@ where
         cdc_ctx,
         source_contract,
         live_wal_segments,
+        sync_phase,
         ..
     } = request;
     let ctx = skippr_core::plugins::SinkWriteContext {
@@ -1436,6 +1643,7 @@ where
         schema_fingerprint,
         cdc_ctx: cdc_ctx.as_ref(),
         source_contract: source_contract.as_ref(),
+        sync_phase,
     };
     ctx.validate_grouped::<<P::Spec as skippr_core::plugins::SinkSpec>::WriteSupport>()
         .map_err(|err| io::Error::new(io::ErrorKind::Unsupported, err))?;
@@ -1531,6 +1739,7 @@ mod tests {
     use crate::wire::write_frame;
     use arrow::array::Int64Array;
     use arrow::datatypes::{DataType, Field, Schema};
+    use futures::StreamExt;
     use skippr_core::plugins::cdc::{sink_capabilities, SinkCapability};
     use skippr_core::plugins::{
         DeterministicObjectOverwrite, GroupedBatchReader, HasSinkSpec, SinkSpec,
@@ -1587,10 +1796,21 @@ mod tests {
     impl DataSink for StreamingTestSink {
         async fn sync(
             &self,
-            _stream: datafusion::execution::SendableRecordBatchStream,
+            mut stream: datafusion::execution::SendableRecordBatchStream,
             _filename: String,
             _cdc_ctx: Option<&skippr_core::plugins::cdc::SyncContext>,
         ) -> io::Result<()> {
+            while let Some(batch) = stream.next().await {
+                let _batch = batch.map_err(|err| io::Error::other(err.to_string()))?;
+                let mut chunks = self.chunks.lock().unwrap();
+                let first = chunks.is_empty();
+                let idx = chunks.len() as u64;
+                chunks.push((idx, 0, false));
+                drop(chunks);
+                if first {
+                    self.first_chunk_seen.notify_one();
+                }
+            }
             Ok(())
         }
 
@@ -1644,6 +1864,7 @@ mod tests {
             source_contract: None,
             payload_mode: RuntimeSinkPayloadMode::GroupedChunks,
             live_wal_segments: None,
+            sync_phase: skippr_core::plugins::cdc::SyncPhase::LiveCdc,
         }
     }
 
@@ -1763,6 +1984,77 @@ mod tests {
         blocked.await.unwrap();
     }
 
+    fn full_stream_test_request(request_id: u64) -> SinkRunRequest {
+        let mut request = grouped_test_request(request_id);
+        request.wal_refs.clear();
+        request.payload_mode = RuntimeSinkPayloadMode::FullStream;
+        request
+    }
+
+    #[tokio::test]
+    async fn full_stream_decodes_before_finish_sink() {
+        let request_id = 42;
+        let first_chunk_seen = Arc::new(tokio::sync::Notify::new());
+        let chunks = Arc::new(StdMutex::new(Vec::new()));
+        let sink = Arc::new(StreamingTestSink {
+            first_chunk_seen: Arc::clone(&first_chunk_seen),
+            chunks: Arc::clone(&chunks),
+        });
+        let (sender, receiver) = mpsc::channel(SINK_DATA_ROUTE_CAPACITY);
+        let request = full_stream_test_request(request_id);
+        let run = tokio::spawn(async move {
+            let (stream, progress) = RuntimeFullStream::start(receiver, request_id).await?;
+            let result = run_sink_request(request, stream, &Some(sink), &None).await?;
+            let progress = copy_full_stream_progress(&progress)?;
+            Ok::<_, io::Error>((result, progress))
+        });
+
+        let encoded = encoded_test_chunk(request_id, 0, 0);
+        let bytes = encoded.arrow_stream_bytes.clone();
+        let mid = (bytes.len() / 2).max(1);
+        sender
+            .send(HostDataFrame::SinkChunk(SinkChunk {
+                request_id,
+                chunk_index: 0,
+                row_offset: 0,
+                rows: 1,
+                arrow_stream_bytes: bytes[..mid].to_vec(),
+            }))
+            .await
+            .unwrap();
+        sender
+            .send(HostDataFrame::SinkChunk(SinkChunk {
+                request_id,
+                chunk_index: 1,
+                row_offset: 0,
+                rows: 0,
+                arrow_stream_bytes: bytes[mid..].to_vec(),
+            }))
+            .await
+            .unwrap();
+        let seen = first_chunk_seen.notified();
+        tokio::time::timeout(std::time::Duration::from_secs(1), seen)
+            .await
+            .expect("sink should decode Arrow IPC before FinishSink");
+        assert!(!run.is_finished());
+
+        sender
+            .send(HostDataFrame::FinishSink(FinishSink {
+                request_id,
+                chunks: 2,
+                rows: 1,
+                bytes: bytes.len() as u64,
+            }))
+            .await
+            .unwrap();
+        let (outcome, progress) = run.await.unwrap().unwrap();
+        assert_eq!(outcome.outcome, SinkWriteOutcome::Applied);
+        assert!(progress.finished);
+        assert_eq!(progress.chunks, 2);
+        assert_eq!(progress.rows, 1);
+        assert!(!chunks.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn matching_local_ledger_is_cache_not_already_applied_authority() {
@@ -1799,6 +2091,7 @@ mod tests {
             source_contract: None,
             payload_mode: RuntimeSinkPayloadMode::GroupedChunks,
             live_wal_segments: None,
+            sync_phase: skippr_core::plugins::cdc::SyncPhase::LiveCdc,
         };
         let manifest =
             ObjectWriteManifest::from_context("c9", "k9", "schema", &request.wal_refs).unwrap();

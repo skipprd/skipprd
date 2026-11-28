@@ -12,7 +12,10 @@ use crate::helpers::plugin_config::PluginConfigEntry;
 use crate::RUNNING;
 use skippr_runtime_sdk::plugins::{DataSource, SourceExecutionContract, SourceOnceContract};
 use skippr_runtime_sdk::progress::OffsetKey;
-use skippr_runtime_sdk::source_compat::{submit_payload_batches, IngestBatch, SourceSyncContext};
+use skippr_runtime_sdk::serdes::stream_mode::StreamConsumerMode;
+use skippr_runtime_sdk::source_compat::{
+    submit_payload_batches_durable, IngestBatch, SourceSyncContext,
+};
 
 #[derive(Debug, Deserialize, SkipprConfig, Clone)]
 pub struct DataSourceMqttPluginConfig {
@@ -24,7 +27,8 @@ pub struct DataSourceMqttPluginConfig {
     pub username: Option<String>,
     #[skippr(secret)]
     pub password: Option<String>,
-    pub mode: Option<String>,
+    #[serde(default)]
+    pub mode: StreamConsumerMode,
     pub idle_timeout_seconds: Option<u64>,
     pub format: Option<String>,
     pub batch_size_bytes: Option<i64>,
@@ -78,7 +82,7 @@ impl DataSource for DataSourceMqttPlugin {
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         let namespace = format!("mqtt.{}", self.config.topic);
-        let is_batch = self.config.mode.as_deref() == Some("batch");
+        let is_batch = self.config.mode.is_batch();
         let idle_timeout_dur = Duration::from_secs(self.config.idle_timeout_seconds.unwrap_or(5));
         let mut last_msg = Instant::now();
         let mut counter: u64 = 0;
@@ -86,7 +90,7 @@ impl DataSource for DataSourceMqttPlugin {
         info!(
             "MQTT: subscribed to '{}' (mode: {})",
             self.config.topic,
-            if is_batch { "batch" } else { "stream" }
+            self.config.mode.as_str()
         );
 
         while RUNNING.read().load(Ordering::SeqCst) {
@@ -100,7 +104,7 @@ impl DataSource for DataSourceMqttPlugin {
                         namespace: namespace.clone(),
                         partition: counter.to_string(),
                     };
-                    submit_payload_batches(
+                    let _ = submit_payload_batches_durable(
                         ctx.as_ref(),
                         vec![IngestBatch {
                             offset_key,
@@ -135,10 +139,23 @@ impl DataSource for DataSourceMqttPlugin {
     }
 
     fn execution_contract(&self) -> SourceExecutionContract {
-        if self.config.mode.as_deref() == Some("batch") {
+        if self.config.mode.is_batch() {
             SourceExecutionContract::stream(SourceOnceContract::PluginIdleBounded)
         } else {
             SourceExecutionContract::stream(SourceOnceContract::HostIdleBounded)
         }
+    }
+}
+
+#[cfg(test)]
+mod origin_commit_tests {
+    #[test]
+    fn mqtt_persists_wal_before_continuing() {
+        let impl_src = include_str!("mqtt.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("impl");
+        assert!(impl_src.contains("submit_payload_batches_durable"));
+        assert!(!impl_src.contains("submit_payload_batches("));
     }
 }

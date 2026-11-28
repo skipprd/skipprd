@@ -340,6 +340,10 @@ impl Harness {
             schema_fingerprint: "fp".to_string(),
             cdc_ctx,
             source_contract,
+            sync_phase: skippr_runtime_sdk::plugins::cdc::derive_sync_phase_from_ctx(
+                cdc_ctx,
+                skippr_runtime_sdk::plugins::cdc::SourceIngestPhase::SnapshotOrFiniteBatch,
+            ),
         })
         .unwrap()
         .with_live_wal_segments(live);

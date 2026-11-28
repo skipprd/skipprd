@@ -17,8 +17,10 @@ WAL catalog commit is the durability boundary. `Closed=1` / `Position` ride on t
 `Position` is for **resume within a growing or CDC stream**, not for typical immutable file/API batches:
 
 - **Postgres CDC** sets an explicit `offset_pos` (LSN) per batch via `IngestBatch::new_with_offset_pos`.
-- **CDC batches** (`cdc_rows` present) always pass the ingest offset gate so changefeed semantics are preserved.
-- File/API sources usually leave `offset_pos` as `None`; ingest compares line numbers only when `offset_pos` is set or CDC rows are present.
+- **CDC batches** (`cdc_rows` with Insert/Update/Delete) always pass the ingest offset gate so changefeed semantics are preserved. Snapshot sidecars (`MutationKind::Snapshot`) are not log CDC.
+- **Relational snapshots** submit one Arrow batch per `SnapshotChunkId`. The offset key's partition is that chunk token (`c{range}_{seq}`). Snapshot helpers never set `offset_pos`; resume is Closed skip of the chunk partition.
+- **File / S3 / SFTP object chunks** keep the source `namespace`. In-flight chunks use `"{object_partition}:{chunk.partition_token()}"` as the offset partition. The terminal chunk uses the whole-object key so `Closed=1` marks the object done. These sources leave `offset_pos` as `None`.
+- File/API sources otherwise leave `offset_pos` as `None`; ingest compares line numbers only when `offset_pos` is set or live CDC rows are present.
 
 ## Ingest gate (`process_batch`)
 

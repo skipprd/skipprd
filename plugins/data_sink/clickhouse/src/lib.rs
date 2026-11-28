@@ -4,16 +4,6 @@ pub use skippr_runtime_sdk::{converters, discover, helpers, ingest, metrics, plu
 #[path = "../../../shared/parquet_util.rs"]
 pub mod parquet_util;
 
-#[path = "../../../shared/cdc_encode.rs"]
-pub mod cdc_encode;
-
-#[path = "../../../shared/cdc_apply_core.rs"]
-mod cdc_apply_core;
-
-pub mod cdc_apply {
-    pub use super::cdc_apply_core::*;
-}
-
 pub mod clickhouse;
 
 pub use clickhouse::*;

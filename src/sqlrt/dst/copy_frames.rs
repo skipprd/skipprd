@@ -49,6 +49,7 @@ fn d_handshake_prepare_sink_rawbytes() {
         source_contract: None,
         payload_mode: RuntimeSinkPayloadMode::RawBytes,
         live_wal_segments: None,
+        sync_phase: crate::plugins::cdc::SyncPhase::LiveCdc,
     };
     let prepare = PrepareSink {
         request_id: 31,
@@ -96,6 +97,9 @@ fn d_copy_grouped_timeout_is_900s() {
     use crate::buffer::ingest_buffer::Buffers;
     assert_eq!(Buffers::GROUPED_COMPACTION_TIMEOUT_SECS, 900);
     assert_eq!(Buffers::grouped_compaction_timeout().as_secs(), 900);
+    let src = include_str!("../../buffer/ingest_buffer.rs");
+    assert!(!src.contains("getenv(\"WAL_GROUPED_COMPACTION_TIMEOUT_SECS\""));
+    assert!(!src.contains("getenv(\"RUNTIME_GROUPED_COMPACTION_TIMEOUT_SECS\""));
 }
 
 #[test]

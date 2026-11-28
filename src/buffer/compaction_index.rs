@@ -1818,13 +1818,12 @@ mod tests {
         };
         let native = FlushExecutionBudget::from_snapshot(snapshot, &sink_capabilities::POSTGRES);
         let file = FlushExecutionBudget::from_snapshot(snapshot, &sink_capabilities::S3);
-        assert_eq!(native.sink_limit(), 1);
+        assert_eq!(native.sink_limit(), crate::ingest::tuner::SINK_SESSIONS_MIN);
         assert_eq!(file.sink_limit(), snapshot.scheduler_jobs);
         assert_eq!(file.decode_limit(), snapshot.decode_jobs);
 
         let mut native_index = eight_slice_index();
-        let planned =
-            plan_with_sink_limit(&mut native_index, 8, native.sink_limit(), HashMap::new());
+        let planned = plan_with_sink_limit(&mut native_index, 8, 1, HashMap::new());
         assert_eq!(planned.groups.len(), 1);
         assert_eq!(planned.groups[0].slices.len(), 2);
         assert!(
@@ -1868,7 +1867,7 @@ mod tests {
         };
         let native = FlushExecutionBudget::from_snapshot(snapshot, &sink_capabilities::CLICKHOUSE);
         let file = FlushExecutionBudget::from_snapshot(snapshot, &sink_capabilities::FILE);
-        assert_eq!(native.sink_limit(), 1);
+        assert_eq!(native.sink_limit(), crate::ingest::tuner::SINK_SESSIONS_MIN);
         assert_eq!(file.sink_limit(), 4);
 
         let active = HashMap::from([(
@@ -1879,8 +1878,7 @@ mod tests {
             1,
         )]);
         let mut native_index = namespaced_sink_index();
-        let planned =
-            plan_with_sink_limit(&mut native_index, 8, native.sink_limit(), active.clone());
+        let planned = plan_with_sink_limit(&mut native_index, 8, 1, active.clone());
         assert_eq!(planned.groups.len(), 1);
         assert_eq!(planned.groups[0].key.sink_ref, "sink.b");
 

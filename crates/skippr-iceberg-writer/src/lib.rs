@@ -58,12 +58,16 @@ use tracing::{info, warn};
 
 mod history;
 mod maintenance;
+mod snapshot_commit;
 mod time_partition;
 use skippr_runtime_sdk::wal_slice_ref::{encode_wal_slices, SNAPSHOT_WAL_SLICES};
 pub use time_partition::layout_partition_spec;
 
 const ICEBERG_FILE_MAX_ROWS: usize = 100_000;
 const ICEBERG_FILE_MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+const SNAPSHOT_FILE_MAX_ROWS: usize = 400_000;
+const SNAPSHOT_FILE_MAX_INPUT_BYTES: usize = 256 * 1024 * 1024;
+const SNAPSHOT_COMPACTION_IDS: &str = "skippr.compaction-ids";
 const ICEBERG_MAX_FILE_WRITES_IN_FLIGHT: usize = 4;
 const ICEBERG_CDC_STATE_SHARDS: u8 = skippr_cdc::ICEBERG_CDC_STATE_SHARDS;
 const ICEBERG_MAX_ENVELOPE_KEYS: usize = 1_000_000;
@@ -74,6 +78,15 @@ const SNAPSHOT_SCHEMA_FINGERPRINT: &str = "skippr.schema-fingerprint";
 const SNAPSHOT_WAL_FINGERPRINT: &str = "skippr.wal-refs-fingerprint-v2";
 const SNAPSHOT_WAL_REF_COUNT: &str = "skippr.wal-ref-count";
 const ALTER_SEQ: &str = "skippr.alter-seq";
+
+fn snapshot_must_park(snapshot: bool, has_equality_deletes: bool) -> io::Result<bool> {
+    if snapshot && has_equality_deletes {
+        return Err(io::Error::other(
+            "Iceberg snapshot grouped writes cannot include equality deletes",
+        ));
+    }
+    Ok(snapshot)
+}
 
 use skippr_runtime_sdk::discover::schema_alter::{apply_alter, CanonicalAlter, CommittedAlter};
 
@@ -140,7 +153,7 @@ fn committed_merge(
 }
 use skippr_runtime_sdk::discover::{OutputMetadata, SkipprDataType};
 use skippr_runtime_sdk::plugins::alter_ddl::InstalledDestSchema;
-use skippr_runtime_sdk::plugins::cdc::EffectiveGuarantee;
+use skippr_runtime_sdk::plugins::cdc::SyncPhase;
 use skippr_runtime_sdk::plugins::source_contract::{
     ensure_source_contract_for_policy, namespace_source_contract, validate_write_policy_for_sink,
     FieldPath, SinkWritePolicySupport, SourceNamespaceContract, WritePolicy,
@@ -184,6 +197,7 @@ pub struct IcebergWriter<S: SinkSpec> {
     catalog: Arc<dyn Catalog>,
     table_cache: RwLock<HashMap<String, CachedIcebergTable>>,
     table_lanes: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    snapshot_commits: Mutex<HashMap<String, SnapshotCommitState>>,
     maintenance_idle: Mutex<HashMap<String, maintenance::TableTotals>>,
     /// Epoch milliseconds; injected so history expiry is deterministic in tests.
     now_ms: fn() -> i64,
@@ -252,6 +266,31 @@ struct MaintenanceOutputs<'a> {
 struct GroupedCommitResult {
     table: iceberg::table::Table,
     already_committed: bool,
+}
+
+struct ParkedSnapshotWrite {
+    pending: IcebergGroupedPending,
+    upload_duration: Option<Duration>,
+    reply: Option<tokio::sync::oneshot::Sender<Result<SinkCallResult, String>>>,
+}
+
+struct SnapshotCommitState {
+    queue: snapshot_commit::SnapshotTableQueue,
+    parked: Vec<ParkedSnapshotWrite>,
+}
+
+enum SnapshotParkResult {
+    Wait(tokio::sync::oneshot::Receiver<Result<SinkCallResult, String>>),
+    Flush(Vec<ParkedSnapshotWrite>),
+}
+
+impl SnapshotCommitState {
+    fn new() -> Self {
+        Self {
+            queue: snapshot_commit::SnapshotTableQueue::new(),
+            parked: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -496,6 +535,10 @@ impl<S: SinkSpec> DataSink for IcebergWriter<S> {
                 schema_fingerprint: String::new(),
                 cdc_ctx,
                 source_contract: None,
+                sync_phase: skippr_runtime_sdk::plugins::cdc::derive_sync_phase_from_ctx(
+                    cdc_ctx,
+                    skippr_runtime_sdk::plugins::cdc::SourceIngestPhase::LiveStream,
+                ),
             },
         )
         .await
@@ -553,34 +596,6 @@ impl<S: SinkSpec> DataSink for IcebergWriter<S> {
                     .await
             }
         }
-    }
-
-    async fn sync_with_context_result(
-        &self,
-        stream: SendableRecordBatchStream,
-        ctx: SinkWriteContext<'_>,
-    ) -> Result<SinkWriteOutcome, io::Error> {
-        if !ctx.is_grouped() {
-            self.sync_with_context(stream, ctx).await?;
-            return Ok(SinkWriteOutcome::Applied);
-        }
-        ctx.validate_grouped::<S::WriteSupport>()
-            .map_err(|err| io::Error::new(io::ErrorKind::Unsupported, err))?;
-        let namespace = BufferChunker::decode_file_namespace(&ctx.filename);
-        let manifest = ObjectWriteManifest::from_context(
-            ctx.compaction_id.clone(),
-            ctx.idempotency_key.clone(),
-            ctx.schema_fingerprint.clone(),
-            &ctx.wal_refs,
-        )?;
-        let location = self.idempotency_manifest_location(&namespace, &ctx.idempotency_key)?;
-        let (bucket, key) = location.parts();
-        if self.manifest_matches(&bucket, &key, &manifest).await? {
-            return Ok(SinkWriteOutcome::AlreadyApplied);
-        }
-        self.sync_with_context(stream, ctx).await?;
-        self.write_manifest(&bucket, &key, &manifest).await?;
-        Ok(SinkWriteOutcome::Applied)
     }
 
     async fn sync_grouped(
@@ -641,87 +656,158 @@ impl<S: SinkSpec> DataSink for IcebergWriter<S> {
             ));
         }
 
+        let snapshot = ctx.sync_phase == SyncPhase::Snapshot;
+        let snapshot_open = std::sync::atomic::AtomicBool::new(false);
+        if snapshot {
+            self.snapshot_begin(&namespace).await;
+            snapshot_open.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let pending_key = grouped_pending_key(&manifest_key);
         let mut reader = Some(reader);
         let mut upload_duration = None;
-        let mut prepared = self
-            .read_grouped_pending(&manifest_bucket, &pending_key)
-            .await?;
-        if let Some(pending) = prepared.as_ref() {
-            validate_grouped_pending(pending, &namespace, &manifest, &ctx.compaction_id)?;
-        }
-        if prepared.is_none() && !grouped_preparation_requires_lane(&ctx, &namespace) {
-            let started = std::time::Instant::now();
-            prepared = Some(
-                self.produce_grouped_pending(
-                    reader
-                        .take()
-                        .ok_or_else(|| io::Error::other("grouped reader was already consumed"))?,
-                    &ctx,
-                    &namespace,
-                    manifest.clone(),
-                )
-                .await?,
-            );
-            upload_duration = Some(started.elapsed());
-        }
+        let produce_result: Result<SinkCallResult, io::Error> = async {
+            let mut prepared = self
+                .read_grouped_pending(&manifest_bucket, &pending_key)
+                .await?;
+            if let Some(pending) = prepared.as_ref() {
+                validate_grouped_pending(pending, &namespace, &manifest, &ctx.compaction_id)?;
+            }
+            if prepared.is_none() && !grouped_preparation_requires_lane(&ctx, &namespace) {
+                let started = std::time::Instant::now();
+                prepared = Some(
+                    self.produce_grouped_pending(
+                        reader.take().ok_or_else(|| {
+                            io::Error::other("grouped reader was already consumed")
+                        })?,
+                        &ctx,
+                        &namespace,
+                        manifest.clone(),
+                    )
+                    .await?,
+                );
+                upload_duration = Some(started.elapsed());
+            }
 
-        let lane = self.table_lane(&namespace).await;
-        let _lane_guard = lane.lock().await;
-        if let Some(existing) = self.read_manifest(&manifest_bucket, &manifest_key).await? {
-            if existing.matches_manifest(&manifest) {
-                return already_applied();
-            }
-            return Err(io::Error::other(format!(
-                "Iceberg grouped manifest mismatch for compaction '{}'",
-                ctx.compaction_id
-            )));
-        }
-        let pending = match self
-            .read_grouped_pending(&manifest_bucket, &pending_key)
-            .await?
-        {
-            Some(pending) => {
-                validate_grouped_pending(&pending, &namespace, &manifest, &ctx.compaction_id)?;
-                pending
-            }
-            None => {
-                let pending = match prepared {
-                    Some(pending) => pending,
-                    None => {
-                        let started = std::time::Instant::now();
-                        let pending = self
-                            .produce_grouped_pending(
-                                reader.take().ok_or_else(|| {
-                                    io::Error::other("grouped reader was already consumed")
-                                })?,
-                                &ctx,
+            let lane = self.table_lane(&namespace).await;
+            let _lane_guard = lane.lock().await;
+            if let Some(existing) = self.read_manifest(&manifest_bucket, &manifest_key).await? {
+                if existing.matches_manifest(&manifest) {
+                    if snapshot {
+                        let parked = self.snapshot_abort(&namespace).await;
+                        snapshot_open.store(false, std::sync::atomic::Ordering::SeqCst);
+                        if !parked.is_empty() {
+                            self.commit_parked_snapshots(
                                 &namespace,
-                                manifest.clone(),
+                                parked,
+                                ctx.live_wal_segments.as_ref(),
                             )
                             .await?;
-                        upload_duration = Some(started.elapsed());
-                        pending
+                        }
                     }
-                };
-                self.write_grouped_pending(&manifest_bucket, &pending_key, &pending)
-                    .await?;
-                pending
+                    return already_applied();
+                }
+                return Err(io::Error::other(format!(
+                    "Iceberg grouped manifest mismatch for compaction '{}'",
+                    ctx.compaction_id
+                )));
             }
-        };
-        let commit_started = std::time::Instant::now();
-        let committed = self.apply_grouped_pending(&namespace, &pending).await?;
-        self.write_manifest(&manifest_bucket, &manifest_key, &manifest)
-            .await?;
-        if committed.already_committed {
-            return already_applied();
+            let pending = match self
+                .read_grouped_pending(&manifest_bucket, &pending_key)
+                .await?
+            {
+                Some(pending) => {
+                    validate_grouped_pending(&pending, &namespace, &manifest, &ctx.compaction_id)?;
+                    pending
+                }
+                None => {
+                    let pending = match prepared {
+                        Some(pending) => pending,
+                        None => {
+                            let started = std::time::Instant::now();
+                            let pending = self
+                                .produce_grouped_pending(
+                                    reader.take().ok_or_else(|| {
+                                        io::Error::other("grouped reader was already consumed")
+                                    })?,
+                                    &ctx,
+                                    &namespace,
+                                    manifest.clone(),
+                                )
+                                .await?;
+                            upload_duration = Some(started.elapsed());
+                            pending
+                        }
+                    };
+                    self.write_grouped_pending(&manifest_bucket, &pending_key, &pending)
+                        .await?;
+                    pending
+                }
+            };
+            let has_deletes = pending
+                .files
+                .iter()
+                .any(|file| file.content == PendingFileContent::EqualityDeletes);
+            if !snapshot_must_park(snapshot, has_deletes)? {
+                let parked = if snapshot {
+                    let parked = self.snapshot_abort(&namespace).await;
+                    snapshot_open.store(false, std::sync::atomic::Ordering::SeqCst);
+                    parked
+                } else {
+                    self.take_snapshot_flush(&namespace).await
+                };
+                if !parked.is_empty() {
+                    self.commit_parked_snapshots(
+                        &namespace,
+                        parked,
+                        ctx.live_wal_segments.as_ref(),
+                    )
+                    .await?;
+                }
+                let commit_started = std::time::Instant::now();
+                let committed = self.apply_grouped_pending(&namespace, &pending).await?;
+                self.write_manifest(&manifest_bucket, &manifest_key, &manifest)
+                    .await?;
+                if committed.already_committed {
+                    return already_applied();
+                }
+                let table = self.maintain(&namespace, committed.table).await;
+                self.expire_history(&namespace, table, ctx.live_wal_segments.as_ref())
+                    .await;
+                let mut result = SinkCallResult::outcome(SinkWriteOutcome::Applied);
+                result.stats =
+                    grouped_write_stats(&pending, upload_duration, commit_started.elapsed());
+                return Ok(result);
+            }
+
+            match self
+                .snapshot_park(&namespace, pending, upload_duration)
+                .await?
+            {
+                SnapshotParkResult::Wait(rx) => {
+                    snapshot_open.store(false, std::sync::atomic::Ordering::SeqCst);
+                    drop(_lane_guard);
+                    rx.await
+                        .map_err(|_| io::Error::other("snapshot commit waiter dropped"))?
+                        .map_err(io::Error::other)
+                }
+                SnapshotParkResult::Flush(parked) => {
+                    snapshot_open.store(false, std::sync::atomic::Ordering::SeqCst);
+                    self.commit_parked_snapshots(&namespace, parked, ctx.live_wal_segments.as_ref())
+                        .await
+                }
+            }
         }
-        let table = self.maintain(&namespace, committed.table).await;
-        self.expire_history(&namespace, table, ctx.live_wal_segments.as_ref())
-            .await;
-        let mut result = SinkCallResult::outcome(SinkWriteOutcome::Applied);
-        result.stats = grouped_write_stats(&pending, upload_duration, commit_started.elapsed());
-        Ok(result)
+        .await;
+        if snapshot_open.load(std::sync::atomic::Ordering::SeqCst) {
+            let lane = self.table_lane(&namespace).await;
+            let _abort_guard = lane.lock().await;
+            let parked = self.snapshot_abort(&namespace).await;
+            if !parked.is_empty() {
+                self.commit_parked_snapshots(&namespace, parked, ctx.live_wal_segments.as_ref())
+                    .await?;
+            }
+        }
+        produce_result
     }
 
     fn capability(&self) -> &'static skippr_runtime_sdk::plugins::cdc::SinkCapability {
@@ -893,6 +979,7 @@ impl<S: SinkSpec> IcebergWriter<S> {
             catalog,
             table_cache: RwLock::new(HashMap::new()),
             table_lanes: Mutex::new(HashMap::new()),
+            snapshot_commits: Mutex::new(HashMap::new()),
             maintenance_idle: Mutex::new(HashMap::new()),
             now_ms: wall_clock_ms,
             _spec: PhantomData,
@@ -1225,6 +1312,222 @@ impl<S: SinkSpec> IcebergWriter<S> {
             },
         );
         Ok(committed)
+    }
+
+    async fn snapshot_begin(&self, namespace: &str) {
+        let mut guard = self.snapshot_commits.lock().await;
+        guard
+            .entry(namespace.to_string())
+            .or_insert_with(SnapshotCommitState::new)
+            .queue
+            .begin_upload();
+    }
+
+    async fn snapshot_abort(&self, namespace: &str) -> Vec<ParkedSnapshotWrite> {
+        let mut guard = self.snapshot_commits.lock().await;
+        let Some(state) = guard.get_mut(namespace) else {
+            return Vec::new();
+        };
+        if state.queue.abort_upload() == snapshot_commit::SnapshotParkDecision::Flush {
+            let _ = state.queue.take_flush();
+            std::mem::take(&mut state.parked)
+        } else {
+            Vec::new()
+        }
+    }
+
+    async fn take_snapshot_flush(&self, namespace: &str) -> Vec<ParkedSnapshotWrite> {
+        let mut guard = self.snapshot_commits.lock().await;
+        let Some(state) = guard.get_mut(namespace) else {
+            return Vec::new();
+        };
+        if !state.queue.force_flush() {
+            return Vec::new();
+        }
+        let _ = state.queue.take_flush();
+        std::mem::take(&mut state.parked)
+    }
+
+    async fn snapshot_park(
+        &self,
+        namespace: &str,
+        pending: IcebergGroupedPending,
+        upload_duration: Option<Duration>,
+    ) -> Result<SnapshotParkResult, io::Error> {
+        let file_count = pending.files.len();
+        let mut guard = self.snapshot_commits.lock().await;
+        let state = guard
+            .entry(namespace.to_string())
+            .or_insert_with(SnapshotCommitState::new);
+        match state.queue.park_files(file_count) {
+            snapshot_commit::SnapshotParkDecision::Flush => {
+                let _ = state.queue.take_flush();
+                let mut parked = std::mem::take(&mut state.parked);
+                parked.push(ParkedSnapshotWrite {
+                    pending,
+                    upload_duration,
+                    reply: None,
+                });
+                Ok(SnapshotParkResult::Flush(parked))
+            }
+            snapshot_commit::SnapshotParkDecision::Wait => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                state.parked.push(ParkedSnapshotWrite {
+                    pending,
+                    upload_duration,
+                    reply: Some(tx),
+                });
+                Ok(SnapshotParkResult::Wait(rx))
+            }
+        }
+    }
+
+    async fn commit_parked_snapshots(
+        &self,
+        namespace: &str,
+        parked: Vec<ParkedSnapshotWrite>,
+        live_wal: Option<&skippr_runtime_sdk::plugins::LiveWalSegments>,
+    ) -> Result<SinkCallResult, io::Error> {
+        if parked.is_empty() {
+            return Ok(SinkCallResult::outcome(SinkWriteOutcome::Applied));
+        }
+        let pendings: Vec<&IcebergGroupedPending> =
+            parked.iter().map(|write| &write.pending).collect();
+        let commit_started = std::time::Instant::now();
+        let (committed, already_ids) =
+            match self.apply_grouped_pending_batch(namespace, &pendings).await {
+                Ok(result) => result,
+                Err(err) => {
+                    let message = err.to_string();
+                    for write in parked {
+                        if let Some(reply) = write.reply {
+                            let _ = reply.send(Err(message.clone()));
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+        let mut flusher = None;
+        for write in parked {
+            let location = self.idempotency_manifest_location(
+                namespace,
+                &write.pending.manifest.idempotency_key,
+            )?;
+            let (bucket, key) = location.parts();
+            self.write_manifest(&bucket, &key, &write.pending.manifest)
+                .await?;
+            let already = already_ids.contains(&write.pending.manifest.compaction_id);
+            let mut result = SinkCallResult::outcome(if already {
+                SinkWriteOutcome::AlreadyApplied
+            } else {
+                SinkWriteOutcome::Applied
+            });
+            if !already {
+                result.stats = grouped_write_stats(
+                    &write.pending,
+                    write.upload_duration,
+                    commit_started.elapsed(),
+                );
+            }
+            match write.reply {
+                Some(reply) => {
+                    let _ = reply.send(Ok(result));
+                }
+                None => flusher = Some(result),
+            }
+        }
+        if !committed.already_committed {
+            let table = self.maintain(namespace, committed.table).await;
+            self.expire_history(namespace, table, live_wal).await;
+        }
+        Ok(flusher.unwrap_or_else(|| SinkCallResult::outcome(SinkWriteOutcome::Applied)))
+    }
+
+    async fn apply_grouped_pending_batch(
+        &self,
+        namespace: &str,
+        pendings: &[&IcebergGroupedPending],
+    ) -> Result<(GroupedCommitResult, HashSet<String>), io::Error> {
+        let (installed_version, metadata) = self.namespace_schema_state(namespace).await?;
+        let table = self
+            .table_for_write(namespace, installed_version, &metadata)
+            .await?;
+        let mut already_ids = HashSet::new();
+        let mut new_pendings = Vec::new();
+        for pending in pendings {
+            if table_has_compaction_id(&table, &pending.manifest.compaction_id) {
+                already_ids.insert(pending.manifest.compaction_id.clone());
+            } else {
+                new_pendings.push(*pending);
+            }
+        }
+        if new_pendings.is_empty() {
+            return Ok((
+                GroupedCommitResult {
+                    table,
+                    already_committed: true,
+                },
+                already_ids,
+            ));
+        }
+        let commit_files = new_pendings
+            .iter()
+            .flat_map(|pending| {
+                pending.files.iter().map(|file| {
+                    self.build_data_file(
+                        &table,
+                        match file.content {
+                            PendingFileContent::Data => DataContentType::Data,
+                            PendingFileContent::EqualityDeletes => DataContentType::EqualityDeletes,
+                        },
+                        file.file_uri.clone(),
+                        file.rows,
+                        file.bytes,
+                        (!file.equality_ids.is_empty()).then(|| file.equality_ids.clone()),
+                        stored_partition_to_struct(&file.partition),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let manifests: Vec<&ObjectWriteManifest> = new_pendings
+            .iter()
+            .map(|pending| &pending.manifest)
+            .collect();
+        let mut merged_delta = BTreeMap::new();
+        for pending in &new_pendings {
+            if pending.state_delta.is_empty() {
+                continue;
+            }
+            let updates: Vec<(&String, &StoredWinnerFile)> = pending.state_delta.iter().collect();
+            apply_cdc_state_delta(&mut merged_delta, &updates).map_err(io::Error::other)?;
+        }
+        let staged = if merged_delta.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.persist_cdc_state_delta(namespace, &merged_delta)
+                .await?
+        };
+        let catalog = Arc::clone(&self.catalog);
+        let committed = self
+            .commit_grouped_batch_with_retries(
+                catalog.as_ref(),
+                table.identifier().clone(),
+                Some(table),
+                commit_files,
+                &manifests,
+            )
+            .await?;
+        if !staged.is_empty() {
+            self.promote_cdc_state(namespace, &staged).await?;
+        }
+        self.table_cache.write().await.insert(
+            namespace.to_string(),
+            CachedIcebergTable {
+                schema_version: installed_version,
+                table: committed.table.clone(),
+            },
+        );
+        Ok((committed, already_ids))
     }
 
     /// Runs under the table lane after a grouped commit. Failure keeps history
@@ -1750,7 +2053,11 @@ impl<S: SinkSpec> IcebergWriter<S> {
             .source_contract
             .cloned()
             .or_else(|| namespace_source_contract(namespace));
-        let policy = if ctx.cdc_ctx.is_some() {
+        let cdc_contract = match ctx.cdc_ctx {
+            Some(cdc) => Some(cdc.require_contract()?.clone()),
+            None => None,
+        };
+        let policy = if cdc_contract.is_some() {
             WritePolicy::Append
         } else {
             resolved_contract
@@ -1773,18 +2080,12 @@ impl<S: SinkSpec> IcebergWriter<S> {
                 .await?
         };
         let reader_schema = reader.schema();
+        let (roll_max_rows, roll_max_bytes) = parquet_roll_limits(ctx.sync_phase);
         assert_batch_columns_are_in_dest(
             reader_schema.as_ref(),
             table.metadata().current_schema(),
         )?;
-        let exact_cdc_contract = ctx
-            .cdc_ctx
-            .and_then(|cdc| cdc.contract.as_ref())
-            .filter(|contract| {
-                contract.effective_guarantee == EffectiveGuarantee::ExactOnceFinalState
-            })
-            .cloned();
-        let equality_ids = if let Some(contract) = exact_cdc_contract.as_ref() {
+        let equality_ids = if let Some(contract) = cdc_contract.as_ref() {
             Some(equality_ids_for_columns(
                 &table,
                 namespace,
@@ -1853,14 +2154,13 @@ impl<S: SinkSpec> IcebergWriter<S> {
         let mut data_rows = 0u64;
         let mut cdc_state = CdcStateSession::default();
         let mut cdc_envelope = Vec::new();
-        let mut cdc_flushed = exact_cdc_contract.is_none();
+        let mut cdc_flushed = cdc_contract.is_none();
         let mut merge_keys = HashSet::new();
 
         loop {
             let (data_batches, delete_batches) = match reader.next_chunk().await? {
                 None => {
-                    let Some(contract) = exact_cdc_contract.as_ref().filter(|_| !cdc_flushed)
-                    else {
+                    let Some(contract) = cdc_contract.as_ref().filter(|_| !cdc_flushed) else {
                         break;
                     };
                     cdc_flushed = true;
@@ -1884,7 +2184,7 @@ impl<S: SinkSpec> IcebergWriter<S> {
                         None => stream,
                     };
                     let batches = collect_record_batches(stream).await?;
-                    if let Some(contract) = exact_cdc_contract.as_ref() {
+                    if let Some(contract) = cdc_contract.as_ref() {
                         // Final state needs every version of a key, so the envelope stays in
                         // memory until the reader ends (bounded by compaction group bytes).
                         self.load_cdc_shards_for(namespace, contract, &batches, &mut cdc_state)
@@ -1914,7 +2214,9 @@ impl<S: SinkSpec> IcebergWriter<S> {
                 partition_spec.as_ref(),
                 require_homogeneous,
             )? {
-                for roll in roll_record_batches(part_batches) {
+                for roll in
+                    roll_record_batches_with_limits(part_batches, roll_max_rows, roll_max_bytes)
+                {
                     let identity = grouped_file_identity(
                         &manifest.idempotency_key,
                         PendingFileContent::Data,
@@ -1949,7 +2251,9 @@ impl<S: SinkSpec> IcebergWriter<S> {
                 partition_spec.as_ref(),
                 require_homogeneous,
             )? {
-                for roll in roll_record_batches(part_batches) {
+                for roll in
+                    roll_record_batches_with_limits(part_batches, roll_max_rows, roll_max_bytes)
+                {
                     let identity = grouped_file_identity(
                         &manifest.idempotency_key,
                         PendingFileContent::EqualityDeletes,
@@ -2360,12 +2664,8 @@ impl<S: SinkSpec> IcebergWriter<S> {
             table.metadata().current_schema(),
         )?;
 
-        let exact_once_cdc = cdc_ctx
-            .and_then(|ctx| ctx.contract.as_ref())
-            .map(|contract| contract.effective_guarantee == EffectiveGuarantee::ExactOnceFinalState)
-            .unwrap_or(false);
-        let (data_stream, delete_stream, state_updates, upsert_rows) = if exact_once_cdc {
-            let ctx = cdc_ctx.expect("exact-once CDC requires sync context");
+        let (data_stream, delete_stream, state_updates, upsert_rows) = if let Some(ctx) = cdc_ctx {
+            let _contract = ctx.require_contract()?;
             let prepared = self.prepare_cdc_stream(stream, &namespace, ctx).await?;
             (
                 prepared.upsert_stream,
@@ -2785,6 +3085,88 @@ impl<S: SinkSpec> IcebergWriter<S> {
         )))
     }
 
+    async fn commit_grouped_batch_with_retries(
+        &self,
+        catalog: &dyn Catalog,
+        table_ident: TableIdent,
+        base: Option<iceberg::table::Table>,
+        commit_files: Vec<iceberg::spec::DataFile>,
+        manifests: &[&ObjectWriteManifest],
+    ) -> Result<GroupedCommitResult, io::Error> {
+        let (data_files, delete_files) = partition_commit_files(commit_files);
+        if !delete_files.is_empty() {
+            return Err(io::Error::other(
+                "snapshot batched Iceberg commit cannot include delete files",
+            ));
+        }
+        if data_files.is_empty() {
+            let table = match base {
+                Some(table) => table,
+                None => catalog
+                    .load_table(&table_ident)
+                    .await
+                    .map_err(|err| io::Error::other(err.to_string()))?,
+            };
+            return Ok(GroupedCommitResult {
+                table,
+                already_committed: true,
+            });
+        }
+        let properties = self.grouped_batch_commit_properties(manifests);
+        let ids: Vec<&str> = manifests
+            .iter()
+            .map(|manifest| manifest.compaction_id.as_str())
+            .collect();
+        let mut base = base;
+        let mut last_err = None;
+        for attempt in 1..=GROUPED_COMMIT_ATTEMPTS {
+            if attempt > 2 {
+                tokio::time::sleep(grouped_commit_backoff(attempt)).await;
+            }
+            let table = match base.take() {
+                Some(table) => table,
+                None => catalog
+                    .load_table(&table_ident)
+                    .await
+                    .map_err(|err| io::Error::other(err.to_string()))?,
+            };
+            if ids.iter().all(|id| table_has_compaction_id(&table, id)) {
+                return Ok(GroupedCommitResult {
+                    table,
+                    already_committed: true,
+                });
+            }
+            let tx = Transaction::new(&table);
+            let tx = tx
+                .fast_append()
+                .with_check_duplicate(false)
+                .set_snapshot_properties(properties.clone())
+                .add_data_files(data_files.clone())
+                .apply(tx)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            match tx.commit_without_rebase(catalog).await {
+                Ok(table) => {
+                    return Ok(GroupedCommitResult {
+                        table,
+                        already_committed: false,
+                    })
+                }
+                Err(err) => {
+                    warn!(
+                        "Iceberg grouped snapshot-batch commit attempt {} failed for {}: {}",
+                        attempt, table_ident, err
+                    );
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
+        Err(io::Error::other(format!(
+            "Iceberg grouped snapshot-batch commit failed after retries for {}: {}",
+            table_ident,
+            last_err.unwrap_or_else(|| "unknown error".to_string())
+        )))
+    }
+
     async fn commit_data_append_with_retries(
         &self,
         catalog: &dyn Catalog,
@@ -2890,12 +3272,7 @@ impl<S: SinkSpec> IcebergWriter<S> {
         namespace: &str,
         ctx: &skippr_runtime_sdk::plugins::cdc::SyncContext,
     ) -> Result<PreparedCdcStreams, io::Error> {
-        let contract = ctx.contract.as_ref().ok_or_else(|| {
-            io::Error::other(format!(
-                "Iceberg CDC namespace '{}' requires a resolved CDC contract",
-                namespace
-            ))
-        })?;
+        let contract = ctx.require_contract()?;
         let batches = collect_record_batches(stream).await?;
         let mut session = CdcStateSession::default();
         self.load_cdc_shards_for(namespace, contract, &batches, &mut session)
@@ -2995,31 +3372,8 @@ impl<S: SinkSpec> IcebergWriter<S> {
         let Some(ctx) = cdc_ctx else {
             return Ok(None);
         };
-        let Some(contract) = ctx.contract.as_ref() else {
-            warn!(
-                "Iceberg received CDC rows for namespace '{}' without a namespace contract; committing encoded CDC rows",
-                namespace
-            );
-            return Ok(None);
-        };
-        if contract.business_key_columns.is_empty() {
-            return Err(io::Error::other(format!(
-                "Iceberg CDC namespace '{}' requires business_key_columns",
-                namespace
-            )));
-        }
-        let schema = table.metadata().current_schema();
-        let mut equality_ids = Vec::with_capacity(contract.business_key_columns.len());
-        for column in &contract.business_key_columns {
-            let field = schema.field_by_name(column).ok_or_else(|| {
-                io::Error::other(format!(
-                    "Iceberg CDC business key '{}' is not present in namespace '{}'",
-                    column, namespace
-                ))
-            })?;
-            equality_ids.push(field.id);
-        }
-        Ok(Some(equality_ids))
+        let contract = ctx.require_contract()?;
+        equality_ids_for_columns(table, namespace, &contract.business_key_columns).map(Some)
     }
 
     async fn ensure_table(
@@ -3250,17 +3604,8 @@ fn grouped_preparation_requires_lane(
     ctx: &skippr_runtime_sdk::plugins::GroupedSinkWriteContext<'_>,
     namespace: &str,
 ) -> bool {
-    if ctx
-        .cdc_ctx
-        .and_then(|cdc| cdc.contract.as_ref())
-        .is_some_and(|contract| {
-            contract.effective_guarantee == EffectiveGuarantee::ExactOnceFinalState
-        })
-    {
-        return true;
-    }
     if ctx.cdc_ctx.is_some() {
-        return false;
+        return true;
     }
     ctx.source_contract
         .cloned()
@@ -3414,7 +3759,22 @@ fn split_batches_by_partition(
     Ok(groups.into_values().collect())
 }
 
+fn parquet_roll_limits(phase: SyncPhase) -> (usize, usize) {
+    match phase {
+        SyncPhase::Snapshot => (SNAPSHOT_FILE_MAX_ROWS, SNAPSHOT_FILE_MAX_INPUT_BYTES),
+        SyncPhase::LiveCdc => (ICEBERG_FILE_MAX_ROWS, ICEBERG_FILE_MAX_INPUT_BYTES),
+    }
+}
+
 fn roll_record_batches(batches: Vec<RecordBatch>) -> Vec<Vec<RecordBatch>> {
+    roll_record_batches_with_limits(batches, ICEBERG_FILE_MAX_ROWS, ICEBERG_FILE_MAX_INPUT_BYTES)
+}
+
+fn roll_record_batches_with_limits(
+    batches: Vec<RecordBatch>,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Vec<Vec<RecordBatch>> {
     let mut rolls = Vec::new();
     let mut current = Vec::new();
     let mut current_rows = 0usize;
@@ -3427,19 +3787,19 @@ fn roll_record_batches(batches: Vec<RecordBatch>) -> Vec<Vec<RecordBatch>> {
         let bytes_per_row =
             batch_bytes.saturating_add(batch.num_rows().saturating_sub(1)) / batch.num_rows();
         let rows_by_bytes = if bytes_per_row == 0 {
-            ICEBERG_FILE_MAX_ROWS
+            max_rows
         } else {
-            (ICEBERG_FILE_MAX_INPUT_BYTES / bytes_per_row).max(1)
+            (max_bytes / bytes_per_row).max(1)
         };
-        let slice_rows = ICEBERG_FILE_MAX_ROWS.min(rows_by_bytes).max(1);
+        let slice_rows = max_rows.min(rows_by_bytes).max(1);
         let mut offset = 0usize;
         while offset < batch.num_rows() {
             let length = slice_rows.min(batch.num_rows() - offset);
             let slice = batch.slice(offset, length);
             let slice_bytes = record_batch_memory_size(&slice);
             let would_exceed = !current.is_empty()
-                && (current_rows.saturating_add(length) > ICEBERG_FILE_MAX_ROWS
-                    || current_bytes.saturating_add(slice_bytes) > ICEBERG_FILE_MAX_INPUT_BYTES);
+                && (current_rows.saturating_add(length) > max_rows
+                    || current_bytes.saturating_add(slice_bytes) > max_bytes);
             if would_exceed {
                 rolls.push(std::mem::take(&mut current));
                 current_rows = 0;
@@ -3730,6 +4090,25 @@ impl<S: SinkSpec> IcebergWriter<S> {
         );
         properties
     }
+
+    fn grouped_batch_commit_properties(
+        &self,
+        manifests: &[&ObjectWriteManifest],
+    ) -> HashMap<String, String> {
+        let mut properties = manifests
+            .first()
+            .map(|manifest| self.grouped_commit_properties(manifest))
+            .unwrap_or_default();
+        let ids: Vec<&str> = manifests
+            .iter()
+            .map(|manifest| manifest.compaction_id.as_str())
+            .collect();
+        properties.insert(
+            SNAPSHOT_COMPACTION_IDS.to_string(),
+            serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string()),
+        );
+        properties
+    }
 }
 
 fn grouped_snapshot_properties(manifest: &ObjectWriteManifest) -> HashMap<String, String> {
@@ -3770,15 +4149,30 @@ fn table_has_grouped_snapshot(
     table: &iceberg::table::Table,
     manifest: &ObjectWriteManifest,
 ) -> bool {
-    let expected = grouped_snapshot_properties(manifest);
-    table.metadata().snapshots().any(|snapshot| {
-        expected.iter().all(|(key, value)| {
-            snapshot
-                .summary()
-                .additional_properties
-                .get(key)
-                .is_some_and(|actual| actual == value)
+    table_has_compaction_id(table, &manifest.compaction_id) || {
+        let expected = grouped_snapshot_properties(manifest);
+        table.metadata().snapshots().any(|snapshot| {
+            expected.iter().all(|(key, value)| {
+                snapshot
+                    .summary()
+                    .additional_properties
+                    .get(key)
+                    .is_some_and(|actual| actual == value)
+            })
         })
+    }
+}
+
+fn table_has_compaction_id(table: &iceberg::table::Table, compaction_id: &str) -> bool {
+    table.metadata().snapshots().any(|snapshot| {
+        let properties = &snapshot.summary().additional_properties;
+        properties
+            .get(SNAPSHOT_COMPACTION_ID)
+            .is_some_and(|actual| actual == compaction_id)
+            || properties
+                .get(SNAPSHOT_COMPACTION_IDS)
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                .is_some_and(|ids| ids.iter().any(|id| id == compaction_id))
     })
 }
 
@@ -5024,6 +5418,7 @@ mod tests {
     use iceberg::spec::{DataFileBuilder, DataFileFormat, Struct};
     use iceberg::CatalogBuilder;
     use serde_json::json;
+    use skippr_runtime_sdk::plugins::cdc::EffectiveGuarantee;
     use skippr_runtime_sdk::protocol::RuntimeOutputLayout;
     use skippr_runtime_sdk::wal_slice_ref::WalSliceRef;
 
@@ -5557,6 +5952,20 @@ mod tests {
             "DataInvalid => Cannot add files that are already referenced by table, files: s3a://bucket/x.parquet"
         ));
         assert!(!is_duplicate_iceberg_file_error("AccessDenied"));
+    }
+
+    #[test]
+    fn snapshot_commit_file_ceiling_is_sixty_four() {
+        assert_eq!(snapshot_commit::MAX_SNAPSHOT_COMMIT_FILES, 64);
+    }
+
+    #[test]
+    fn snapshot_must_park_data_only_and_rejects_equality_deletes() {
+        assert!(snapshot_must_park(true, false).unwrap());
+        assert!(!snapshot_must_park(false, true).unwrap());
+        assert!(!snapshot_must_park(false, false).unwrap());
+        let err = snapshot_must_park(true, true).unwrap_err();
+        assert!(err.to_string().contains("equality deletes"));
     }
 
     #[test]
@@ -6213,6 +6622,14 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_abort_holds_table_lane() {
+        let src = include_str!("lib.rs");
+        let prod = src.split("mod tests").next().unwrap_or(src);
+        assert!(prod.contains("let _abort_guard = lane.lock().await"));
+        assert!(prod.contains("snapshot_abort(&namespace)"));
+    }
+
+    #[test]
     fn legacy_grouped_manifest_is_not_replayed() {
         let src = include_str!("lib.rs");
         let prod = src.split("mod tests").next().unwrap_or(src);
@@ -6228,6 +6645,10 @@ mod tests {
         assert!(!prod.contains("fn load_cdc_state("));
         assert!(!prod.contains("fn persist_cdc_state("));
         assert!(!prod.contains("legacy_state"));
+        assert!(
+            !prod.contains("async fn sync_with_context_result"),
+            "grouped Iceberg writes use DataSink::sync_grouped via the trait default"
+        );
     }
 
     #[test]

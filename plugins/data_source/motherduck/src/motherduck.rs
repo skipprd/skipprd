@@ -2,14 +2,18 @@ use skippr_runtime_sdk::SkipprConfig;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use reqwest::Client;
 use serde_derive::Deserialize;
 use tracing::info;
 
 use crate::helpers::plugin_config::PluginConfigEntry;
+use crate::json_arrow::{JsonDataArrayDecoder, JsonTypedEncoder};
+use skippr_runtime_sdk::helpers::configuration::runtime_child_config;
+use skippr_runtime_sdk::helpers::snapshot_chunk::{snapshot_batch_rows, SnapshotChunkId};
 use skippr_runtime_sdk::plugins::DataSource;
-use skippr_runtime_sdk::progress::OffsetKey;
-use skippr_runtime_sdk::source_compat::{submit_payload_batches, IngestBatch, SourceSyncContext};
+use skippr_runtime_sdk::snapshot::submit_snapshot_chunk;
+use skippr_runtime_sdk::source_compat::SourceSyncContext;
 
 #[derive(Debug, Deserialize, SkipprConfig, Clone)]
 pub struct DataSourceMotherduckPluginConfig {
@@ -47,7 +51,15 @@ impl DataSourceMotherduckPlugin {
         }
     }
 
-    async fn execute_sql(&self, sql: &str) -> Result<serde_json::Value, std::io::Error> {
+    async fn stream_sql(
+        &self,
+        sql: &str,
+        ingest_config: &skippr_runtime_sdk::helpers::configuration::Config,
+        ctx: &dyn SourceSyncContext,
+        namespace: &str,
+        source_uri: &str,
+        batch_rows: usize,
+    ) -> Result<(), std::io::Error> {
         let mut payload = serde_json::json!({ "sql": sql });
         if let Some(ref db) = self.config.database {
             payload["database"] = serde_json::json!(db);
@@ -64,36 +76,97 @@ impl DataSourceMotherduckPlugin {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| std::io::Error::other(format!("MotherDuck request: {}", e)))?;
+            .map_err(|e| std::io::Error::other(format!("MotherDuck request: {e}")))?;
 
         let status = resp.status();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| std::io::Error::other(format!("MotherDuck response parse: {}", e)))?;
-
         if !status.is_success() {
+            let body: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| std::io::Error::other(format!("MotherDuck response parse: {e}")))?;
             let msg = body["message"]
                 .as_str()
                 .or_else(|| body["error"].as_str())
                 .unwrap_or("unknown error");
             return Err(std::io::Error::other(format!(
-                "MotherDuck API HTTP {}: {}",
-                status, msg
+                "MotherDuck API HTTP {status}: {msg}"
             )));
         }
 
-        Ok(body)
+        let mut stream = resp.bytes_stream();
+        let mut decoder = JsonDataArrayDecoder::new();
+        let mut encoder = JsonTypedEncoder::new();
+        let mut maps = Vec::new();
+        let mut chunk = SnapshotChunkId::first_in_range(0);
+        while let Some(item) = stream.next().await {
+            let bytes = item.map_err(|err| std::io::Error::other(err.to_string()))?;
+            for map in decoder.push(&bytes)? {
+                maps.push(map);
+                if maps.len() >= batch_rows {
+                    submit_typed_maps(
+                        ctx,
+                        ingest_config,
+                        namespace,
+                        source_uri,
+                        chunk,
+                        &mut encoder,
+                        &maps,
+                    )?;
+                    maps.clear();
+                    chunk = chunk.next_seq();
+                }
+            }
+        }
+        for map in decoder.finish()? {
+            maps.push(map);
+            if maps.len() >= batch_rows {
+                submit_typed_maps(
+                    ctx,
+                    ingest_config,
+                    namespace,
+                    source_uri,
+                    chunk,
+                    &mut encoder,
+                    &maps,
+                )?;
+                maps.clear();
+                chunk = chunk.next_seq();
+            }
+        }
+        if !maps.is_empty() {
+            submit_typed_maps(
+                ctx,
+                ingest_config,
+                namespace,
+                source_uri,
+                chunk,
+                &mut encoder,
+                &maps,
+            )?;
+        }
+        Ok(())
     }
+}
 
-    fn rows_from_response(body: &serde_json::Value) -> Vec<String> {
-        let Some(data) = body.get("data").and_then(|d| d.as_array()) else {
-            return Vec::new();
-        };
-        data.iter()
-            .filter_map(|row| serde_json::to_string(row).ok())
-            .collect()
-    }
+fn submit_typed_maps(
+    ctx: &dyn SourceSyncContext,
+    ingest_config: &skippr_runtime_sdk::helpers::configuration::Config,
+    namespace: &str,
+    source_uri: &str,
+    chunk: SnapshotChunkId,
+    encoder: &mut JsonTypedEncoder,
+    maps: &[serde_json::Map<String, serde_json::Value>],
+) -> Result<(), std::io::Error> {
+    let batch = encoder.encode(maps)?;
+    submit_snapshot_chunk(
+        ctx,
+        ingest_config,
+        namespace.to_string(),
+        chunk,
+        source_uri.to_string(),
+        &batch,
+        None,
+    )
 }
 
 #[async_trait]
@@ -104,7 +177,15 @@ impl DataSource for DataSourceMotherduckPlugin {
         } else if let Some(ref tables) = self.config.tables {
             tables
                 .iter()
-                .map(|t| (t.clone(), format!("SELECT * FROM {}", t)))
+                .map(|t| {
+                    (
+                        t.clone(),
+                        format!(
+                            "SELECT * FROM {}",
+                            skippr_runtime_sdk::helpers::sql_ident::quote_pg_ident(t)
+                        ),
+                    )
+                })
                 .collect()
         } else {
             return Err(std::io::Error::other(
@@ -112,43 +193,23 @@ impl DataSource for DataSourceMotherduckPlugin {
             ));
         };
 
-        let batch_size = self.config.batch_size_rows.unwrap_or(10_000);
+        let batch_rows = snapshot_batch_rows(self.config.batch_size_rows);
         let db_label = self.config.database.as_deref().unwrap_or("motherduck");
+        let ingest_config = runtime_child_config();
 
         for (table_name, query) in &queries {
-            let body = self.execute_sql(query).await?;
-            let rows = Self::rows_from_response(&body);
-
-            let namespace = format!("motherduck.{}.{}", db_label, table_name);
-            info!("MotherDuck input: {} rows from {}", rows.len(), table_name);
-
-            let offset_key = OffsetKey {
-                namespace: namespace.clone(),
-                partition: table_name.clone(),
-            };
-
-            let mut current_batch: Vec<IngestBatch> = Vec::new();
-
-            for json_str in rows {
-                let bytes = json_str.len();
-                current_batch.push(IngestBatch {
-                    offset_key: offset_key.clone(),
-                    data: json_str.into(),
-                    bytes,
-                    offset_pos: None,
-                    source_uri: format!("motherduck://{}/{}", db_label, table_name),
-                    namespace: Some(namespace.clone()),
-                    cdc_rows: None,
-                });
-
-                if current_batch.len() >= batch_size {
-                    submit_payload_batches(ctx.as_ref(), std::mem::take(&mut current_batch))?;
-                }
-            }
-
-            if !current_batch.is_empty() {
-                submit_payload_batches(ctx.as_ref(), current_batch)?;
-            }
+            let namespace = format!("motherduck.{db_label}.{table_name}");
+            let source_uri = format!("motherduck://{db_label}/{table_name}");
+            info!("MotherDuck input: querying {table_name}");
+            self.stream_sql(
+                query,
+                &ingest_config,
+                ctx.as_ref(),
+                &namespace,
+                &source_uri,
+                batch_rows,
+            )
+            .await?;
         }
 
         Ok(())
@@ -156,5 +217,47 @@ impl DataSource for DataSourceMotherduckPlugin {
 
     fn execution_contract(&self) -> skippr_runtime_sdk::plugins::SourceExecutionContract {
         skippr_runtime_sdk::plugins::SourceExecutionContract::finite()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::DataType;
+
+    #[test]
+    fn http_envelope_chunks_share_frozen_schema() {
+        let body = br#"{"data":[{"id":1},{"id":2},{"id":3}]}"#;
+        let mut decoder = JsonDataArrayDecoder::new();
+        let mut encoder = JsonTypedEncoder::new();
+        let mut maps = decoder.push(body).unwrap();
+        maps.extend(decoder.finish().unwrap());
+        assert_eq!(maps.len(), 3);
+        let first = encoder.encode(&maps[..1]).unwrap();
+        let rest = encoder.encode(&maps[1..]).unwrap();
+        assert_eq!(
+            first
+                .schema()
+                .field(first.schema().index_of("id").unwrap())
+                .data_type(),
+            &DataType::Int64
+        );
+        assert_eq!(
+            rest.schema()
+                .field(rest.schema().index_of("id").unwrap())
+                .data_type(),
+            &DataType::Int64
+        );
+        assert_eq!(rest.num_rows(), 2);
+    }
+
+    #[test]
+    fn snapshot_sql_quotes_table_idents() {
+        let prod = include_str!("motherduck.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(prod.contains("quote_pg_ident(t)"));
+        assert!(!prod.contains("SELECT * FROM {t}"));
     }
 }

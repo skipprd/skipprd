@@ -461,13 +461,7 @@ impl DataSinkPostgresPlugin {
         filename: String,
         ctx: &SyncContext,
     ) -> Result<(), std::io::Error> {
-        let contract = match ctx.contract.as_ref() {
-            Some(c) if !c.business_key_columns.is_empty() => c,
-            _ => {
-                info!(target: "postgres", "CDC context without contract or business keys; falling back to append");
-                return self.inner_sync(stream, filename).await;
-            }
-        };
+        let contract = ctx.require_contract()?;
 
         let namespace = BufferChunker::decode_file_namespace(&filename);
         let table_name = dest_table_name(&namespace);

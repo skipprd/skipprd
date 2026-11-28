@@ -184,6 +184,29 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "apache-avro"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ceb7c683b2f8f40970b70e39ff8be514c95b96fcb9c4af87e1ed2cb2e10801a0"
+dependencies = [
+ "digest 0.10.7",
+ "lazy_static",
+ "libflate 2.3.2",
+ "log",
+ "num-bigint 0.4.8",
+ "quad-rand",
+ "rand 0.8.8",
+ "regex-lite",
+ "serde",
+ "serde_json",
+ "strum 0.25.0",
+ "strum_macros 0.25.3",
+ "thiserror 1.0.69",
+ "typed-builder 0.16.2",
+ "uuid 1.29.0",
+]
+
+[[package]]
+name = "apache-avro"
 version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36fa98bc79671c7981272d91a8753a928ff6a1cd8e4f20a44c45bd5d313840bf"
@@ -1006,7 +1029,7 @@ dependencies = [
  "byteorder",
  "digest 0.9.0",
  "lazy_static",
- "libflate",
+ "libflate 1.4.0",
  "num-bigint 0.2.6",
  "rand 0.7.3",
  "serde",
@@ -3061,6 +3084,12 @@ dependencies = [
  "quote",
  "syn 3.0.9",
 ]
+
+[[package]]
+name = "dary_heap"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b1e3a325bc115f096c8b77bbf027a7c2592230e70be2d985be950d3d5e60ebe"
 
 [[package]]
 name = "dashmap"
@@ -5861,6 +5890,12 @@ dependencies = [
 
 [[package]]
 name = "heck"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95505c38b4572b2d910cecb0281560f54b440a19336cbbcb27bf6ce6adc6f5a8"
+
+[[package]]
+name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
@@ -6219,7 +6254,7 @@ name = "iceberg"
 version = "0.9.1"
 dependencies = [
  "anyhow",
- "apache-avro",
+ "apache-avro 0.21.0",
  "array-init",
  "arrow-arith 59.3.1",
  "arrow-array 59.3.1",
@@ -7241,7 +7276,20 @@ checksum = "5ff4ae71b685bbad2f2f391fe74f6b7659a34871c08b210fdc039e43bee07d18"
 dependencies = [
  "adler32",
  "crc32fast",
- "libflate_lz77",
+ "libflate_lz77 1.2.0",
+]
+
+[[package]]
+name = "libflate"
+version = "2.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "561a8da1a50e1428d3c51321dafeca849df992a5bb67720c386131234caba82e"
+dependencies = [
+ "adler32",
+ "crc32fast",
+ "dary_heap",
+ "libflate_lz77 2.3.0",
+ "no_std_io2",
 ]
 
 [[package]]
@@ -7250,6 +7298,17 @@ version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a52d3a8bfc85f250440e4424db7d857e241a3aebbbe301f3eb606ab15c39acbf"
 dependencies = [
+ "rle-decode-fast",
+]
+
+[[package]]
+name = "libflate_lz77"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff7a10e427698aef6eef269482776debfef63384d30f13aad39a1a95e0e098fd"
+dependencies = [
+ "hashbrown 0.16.1",
+ "no_std_io2",
  "rle-decode-fast",
 ]
 
@@ -7879,6 +7938,15 @@ dependencies = [
  "cfg-if 1.0.5",
  "cfg_aliases",
  "libc",
+]
+
+[[package]]
+name = "no_std_io2"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "418abd1b6d34fbf6cae440dc874771b0525a604428704c76e48b29a5e67b8003"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -8862,6 +8930,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "851ca9db4932932d69f3ea811b1abe63087a0f740a47692619dd40d4899b68be"
 dependencies = [
  "bytes",
+ "chrono",
  "fallible-iterator",
  "postgres-protocol",
 ]
@@ -9500,6 +9569,7 @@ dependencies = [
  "libz-sys",
  "num_enum",
  "pkg-config",
+ "zstd-sys",
 ]
 
 [[package]]
@@ -11002,11 +11072,8 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
- "dashmap 5.5.3",
  "datafusion 55.2.0",
  "futures",
- "hex",
- "once_cell",
  "parquet 59.3.1",
  "reqwest 0.12.28",
  "serde",
@@ -11101,6 +11168,30 @@ dependencies = [
  "serde_derive",
  "skippr-cdc",
  "skippr-object-writer",
+ "skippr-runtime-sdk",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "skippr-plugin-data-sink-kafka"
+version = "0.1.18"
+dependencies = [
+ "apache-avro 0.16.0",
+ "arrow 59.3.1",
+ "async-trait",
+ "bytes",
+ "clap",
+ "datafusion 55.2.0",
+ "futures",
+ "hex",
+ "parquet 59.3.1",
+ "rdkafka",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "skippr-cdc",
  "skippr-runtime-sdk",
  "tokio",
  "tracing",
@@ -11393,12 +11484,15 @@ dependencies = [
 name = "skippr-plugin-data-source-clickhouse"
 version = "0.1.18"
 dependencies = [
+ "arrow 59.3.1",
  "async-trait",
  "clap",
  "datafusion 55.2.0",
+ "futures",
  "reqwest 0.12.28",
  "serde",
  "serde_derive",
+ "serde_json",
  "skippr-runtime-sdk",
  "tokio",
  "tracing",
@@ -11600,14 +11694,18 @@ dependencies = [
 name = "skippr-plugin-data-source-kafka"
 version = "0.1.18"
 dependencies = [
+ "apache-avro 0.16.0",
+ "arrow 59.3.1",
  "async-trait",
  "clap",
  "datafusion 55.2.0",
  "futures",
+ "hex",
  "rdkafka",
  "serde",
  "serde_derive",
  "serde_json",
+ "skippr-cdc",
  "skippr-runtime-sdk",
  "tokio",
  "tracing",
@@ -11704,9 +11802,11 @@ dependencies = [
 name = "skippr-plugin-data-source-motherduck"
 version = "0.1.18"
 dependencies = [
+ "arrow 59.3.1",
  "async-trait",
  "clap",
  "datafusion 55.2.0",
+ "futures",
  "reqwest 0.12.28",
  "serde",
  "serde_derive",
@@ -11736,10 +11836,12 @@ dependencies = [
 name = "skippr-plugin-data-source-mssql"
 version = "0.1.20"
 dependencies = [
+ "arrow 59.3.1",
  "async-trait",
  "chrono",
  "clap",
  "datafusion 55.2.0",
+ "futures",
  "serde",
  "serde_derive",
  "serde_json",
@@ -11754,7 +11856,9 @@ dependencies = [
 name = "skippr-plugin-data-source-mysql"
 version = "0.1.20"
 dependencies = [
+ "arrow 59.3.1",
  "async-trait",
+ "chrono",
  "clap",
  "datafusion 55.2.0",
  "futures",
@@ -11811,8 +11915,11 @@ dependencies = [
 name = "skippr-plugin-data-source-postgres"
 version = "0.1.20"
 dependencies = [
+ "arrow 59.3.1",
  "async-trait",
+ "chrono",
  "clap",
+ "futures",
  "pgwire-replication",
  "serde",
  "serde_derive",
@@ -11827,9 +11934,11 @@ dependencies = [
 name = "skippr-plugin-data-source-redshift"
 version = "0.1.18"
 dependencies = [
+ "arrow 59.3.1",
  "async-trait",
  "aws-config",
  "aws-sdk-redshiftdata",
+ "chrono",
  "clap",
  "datafusion 55.2.0",
  "hex",
@@ -11864,14 +11973,17 @@ dependencies = [
 name = "skippr-plugin-data-source-s3"
 version = "0.1.20"
 dependencies = [
+ "arrow 59.3.1",
  "async-trait",
  "aws-config",
  "aws-sdk-s3",
+ "bytes",
  "clap",
  "datafusion 55.2.0",
  "flate2",
  "futures",
  "num_cpus",
+ "parquet 59.3.1",
  "serde",
  "serde_derive",
  "skippr-runtime-sdk",
@@ -11884,10 +11996,13 @@ dependencies = [
 name = "skippr-plugin-data-source-sftp"
 version = "0.1.18"
 dependencies = [
+ "arrow 59.3.1",
  "async-trait",
+ "bytes",
  "clap",
  "datafusion 55.2.0",
  "glob",
+ "parquet 59.3.1",
  "serde",
  "serde_derive",
  "skippr-runtime-sdk",
@@ -12127,6 +12242,7 @@ dependencies = [
  "arrow-schema 59.3.1",
  "async-trait",
  "bincode",
+ "bytes",
  "clap",
  "datafusion 55.2.0",
  "futures",
@@ -12488,6 +12604,12 @@ checksum = "57bd81eb48f4c437cadc685403cad539345bf703d78e63707418431cecd4522b"
 
 [[package]]
 name = "strum"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "290d54ea6f91c969195bdbcd7442c8c2a2ba87da8bf60a7ee86a235d4bc1e125"
+
+[[package]]
+name = "strum"
 version = "0.26.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fec0f0aef304996cf250b31b5a10dee7980c85da9d759361292b8bca5a18f06"
@@ -12514,6 +12636,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 1.0.109",
+]
+
+[[package]]
+name = "strum_macros"
+version = "0.25.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23dc1fa9ac9c169a78ba62f0b841814b7abae11bdd047b9c58f893439e309ea0"
+dependencies = [
+ "heck 0.4.1",
+ "proc-macro2",
+ "quote",
+ "rustversion",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -13331,6 +13466,15 @@ dependencies = [
 
 [[package]]
 name = "typed-builder"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34085c17941e36627a879208083e25d357243812c30e7d7387c3b954f30ade16"
+dependencies = [
+ "typed-builder-macro 0.16.2",
+]
+
+[[package]]
+name = "typed-builder"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd9d30e3a08026c78f246b173243cf07b3696d274debd26680773b6773c2afc7"
@@ -13345,6 +13489,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "398a3a3c918c96de527dc11e6e846cd549d4508030b8a33e1da12789c856b81a"
 dependencies = [
  "typed-builder-macro 0.22.0",
+]
+
+[[package]]
+name = "typed-builder-macro"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f03ca4cb38206e2bef0700092660bb74d696f808514dae47fa1467cbfe26e96e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

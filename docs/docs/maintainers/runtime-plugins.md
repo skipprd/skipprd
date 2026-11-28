@@ -169,15 +169,9 @@ Use pins sparingly. The intended steady state is:
 
 ## Runtime sink process budget
 
-`RUNTIME_SINK_CONNECTION_POOL_SIZE` is retained for compatibility, but its value is the global
-total number of runtime data-sink child processes in the host, not a per-sink pool size.
-`RUNTIME_SINK_POOL_TARGET` has the same global-total meaning. Both are capped at 16.
+Sink session demand is `FlushBudgetSnapshot.sink_sessions` from the ingest tuner (`memory_gib / 2`, clamp 2..16). When host memory is unknown, `sink_sessions` is 2 (the clamp floor). Backpressure and idle decrease never publish below that floor. The host reads that snapshot (`current_flush_budget().sink_sessions`) and derives child count under a fixed process ceiling of 16. There is no `RUNTIME_SINK_*` operator env. Test-only `RUNTIME_SINK_*_PIN` atomics pin budgets in unit tests.
 
-The host reserves at least one worker for every configured sink binding and divides remaining
-workers fairly between primary and deadletter. If the configured total is below the binding count,
-the host clamps it to that count and logs the clamp. Protocol v17 pools remain sequential and do
-not shrink after growth; idle reaping and child multiplexing are delivered in the follow-up runtime
-commit.
+SkipprLake / Iceberg snapshot grouped writes park files until `MAX_SNAPSHOT_COMMIT_FILES` (64) or the current upload wave ends, then one table commit. CDC grouped writes commit immediately. Snapshot waves that include equality deletes fail closed.
 
 ## Shared helper code
 

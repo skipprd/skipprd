@@ -137,6 +137,8 @@ pub enum DataSinkKindCmd {
     File(DataSinkFileArgs),
     #[command(name = "gcs")]
     Gcs(DataSinkGcsArgs),
+    #[command(name = "kafka")]
+    Kafka(DataSinkKafkaArgs),
     #[command(name = "motherduck")]
     Motherduck(DataSinkMotherduckArgs),
     #[command(name = "postgres")]
@@ -1057,9 +1059,6 @@ pub struct DataSourceKafkaArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cdc_mode: Option<String>,
-    #[arg(long)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub debezium_format: Option<String>,
 }
 
 impl DataSourceKafkaArgs {
@@ -1467,6 +1466,9 @@ pub struct DataSourceMysqlArgs {
     pub tables: Vec<String>,
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_size_rows: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1628,6 +1630,9 @@ pub struct DataSourceRedshiftArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_size_rows: Option<String>,
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
@@ -2669,6 +2674,49 @@ impl DataSinkGcsArgs {
 }
 
 #[derive(Parser, Clone, PartialEq, Default, Serialize)]
+pub struct DataSinkKafkaArgs {
+    #[arg(long)]
+    #[serde(skip)]
+    pub pipeline: Option<String>,
+    #[arg(long)]
+    #[serde(skip)]
+    pub name: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brokers: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_prefix: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_registry_url: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_protocol: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sasl_mechanism: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sasl_username: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sasl_password: Option<String>,
+}
+
+impl DataSinkKafkaArgs {
+    pub fn to_yaml_map(&self) -> BTreeMap<String, serde_yaml::Value> {
+        crate::connect::yaml_map_from_serialize(self)
+    }
+}
+
+#[derive(Parser, Clone, PartialEq, Default, Serialize)]
 pub struct DataSinkMotherduckArgs {
     #[arg(long)]
     #[serde(skip)]
@@ -3167,6 +3215,9 @@ impl ConnectRoleCmd {
                 kind: DataSinkKindCmd::Gcs(_),
             } => ConnectPlugin::DataSinkGcs,
             Self::DataSink {
+                kind: DataSinkKindCmd::Kafka(_),
+            } => ConnectPlugin::DataSinkKafka,
+            Self::DataSink {
                 kind: DataSinkKindCmd::Motherduck(_),
             } => ConnectPlugin::DataSinkMotherduck,
             Self::DataSink {
@@ -3358,6 +3409,9 @@ impl ConnectRoleCmd {
             } => args.pipeline.as_deref(),
             Self::DataSink {
                 kind: DataSinkKindCmd::Gcs(args),
+            } => args.pipeline.as_deref(),
+            Self::DataSink {
+                kind: DataSinkKindCmd::Kafka(args),
             } => args.pipeline.as_deref(),
             Self::DataSink {
                 kind: DataSinkKindCmd::Motherduck(args),
@@ -3553,6 +3607,9 @@ impl ConnectRoleCmd {
                 kind: DataSinkKindCmd::Gcs(args),
             } => args.name.as_deref(),
             Self::DataSink {
+                kind: DataSinkKindCmd::Kafka(args),
+            } => args.name.as_deref(),
+            Self::DataSink {
                 kind: DataSinkKindCmd::Motherduck(args),
             } => args.name.as_deref(),
             Self::DataSink {
@@ -3744,6 +3801,9 @@ impl ConnectRoleCmd {
             } => args.to_yaml_map(),
             Self::DataSink {
                 kind: DataSinkKindCmd::Gcs(args),
+            } => args.to_yaml_map(),
+            Self::DataSink {
+                kind: DataSinkKindCmd::Kafka(args),
             } => args.to_yaml_map(),
             Self::DataSink {
                 kind: DataSinkKindCmd::Motherduck(args),

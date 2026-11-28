@@ -98,28 +98,27 @@ impl Drop for CatalogOperationPermit {
     }
 }
 
-static PROCESS_CATALOG_OPERATION_BUDGET: Lazy<Arc<CatalogOperationBudget>> = Lazy::new(|| {
-    CatalogOperationBudget::new(
-        crate::ingest::tuner::current_flush_budget()
-            .catalog_operations
-            .max(1),
-    )
-});
+static PROCESS_CATALOG_OPERATION_BUDGET: Lazy<Arc<CatalogOperationBudget>> =
+    Lazy::new(|| CatalogOperationBudget::new(1));
 static CATALOG_OPERATION_BUDGET_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 
 pub fn process_catalog_operation_budget() -> Arc<CatalogOperationBudget> {
     Arc::clone(&PROCESS_CATALOG_OPERATION_BUDGET)
 }
 
-pub fn refresh_process_catalog_operation_budget() -> usize {
+pub fn set_process_catalog_operation_budget(catalog_operations: usize) -> usize {
     let target = match CATALOG_OPERATION_BUDGET_OVERRIDE.load(Ordering::Acquire) {
-        0 => crate::ingest::tuner::current_flush_budget()
-            .catalog_operations
-            .max(1),
+        0 => catalog_operations.max(1),
         target => target,
     };
     PROCESS_CATALOG_OPERATION_BUDGET.set_target(target);
     target
+}
+
+pub fn refresh_process_catalog_operation_budget() -> usize {
+    set_process_catalog_operation_budget(
+        crate::ingest::tuner::current_flush_budget().catalog_operations,
+    )
 }
 
 #[doc(hidden)]
@@ -172,5 +171,22 @@ mod tests {
         assert_eq!(budget.active(), 3);
         drop((third, fourth, fifth));
         assert_eq!(budget.active(), 0);
+    }
+
+    #[test]
+    fn process_catalog_budget_lazy_does_not_freeze_tuner_generation_zero() {
+        let prod = include_str!("catalog_budget.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(prod.contains("CatalogOperationBudget::new(1)"));
+        assert!(!prod.contains("Lazy::new(|| {\n    CatalogOperationBudget::new(\n        crate::ingest::tuner::current_flush_budget()"));
+        crate::ingest::tuner::apply_env_caps();
+        let expected = crate::ingest::tuner::current_flush_budget()
+            .catalog_operations
+            .max(1);
+        let target = refresh_process_catalog_operation_budget();
+        assert_eq!(target, expected);
+        assert_eq!(process_catalog_operation_budget().target(), expected);
     }
 }

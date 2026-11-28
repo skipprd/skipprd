@@ -22,9 +22,14 @@ from catalog import (  # noqa: E402
     validate_scenario_asserts,
 )
 from fixtures import (  # noqa: E402
+    EXACT_ARROW_AVRO_SCHEMA,
+    encode_avro_ocf_bytes,
     exact_arrow_record,
     is_exact_arrow_eligible_record,
+    kafka_payload_bytes,
     nested_flatten_record,
+    source_ext,
+    write_avro_ocf,
 )
 from parse import PREFIX, PerfParseError, missing_phases, parse_perf_events  # noqa: E402
 
@@ -90,6 +95,13 @@ class PerfCatalogTests(unittest.TestCase):
         self.assertEqual(skipprd_csv["kind"], "ingest")
         self.assertEqual(skipprd_csv["source_format"], "csv")
         self.assertEqual(skipprd_csv["sink"], "duckdb")
+        csv_lake = catalog["scenarios"]["ingest-csv-skipprlake"]
+        self.assertEqual(csv_lake["kind"], "ingest")
+        self.assertEqual(csv_lake["source_format"], "csv")
+        self.assertEqual(csv_lake["sink"], "skipprlake")
+        avro_duck = catalog["scenarios"]["ingest-avro-duckdb"]
+        self.assertEqual(avro_duck["source_format"], "avro")
+        self.assertEqual(avro_duck["sink"], "duckdb")
         self.assertGreaterEqual(int(fast.get("rows") or 0), 100000)
         self.assertGreaterEqual(int(csv_fast.get("rows") or 0), 100000)
         self.assertLess(int(inserts.get("rows") or 0), int(fast.get("rows") or 0))
@@ -131,6 +143,88 @@ class PerfCatalogTests(unittest.TestCase):
         self.assertRegex(
             workflow,
             r"- scenario: ingest-json-parquet\n\s+profile: flamegraph",
+        )
+
+    def test_file_s3_kafka_format_matrix_covers_json_csv_avro(self) -> None:
+        catalog = load_catalog()
+        expected = {
+            ("ingest-csv-skipprlake", "ingest", "csv", "skipprlake"),
+            ("ingest-avro-duckdb", "ingest", "avro", "duckdb"),
+            ("ingest-avro-skipprlake", "ingest", "avro", "skipprlake"),
+            ("ingest-s3-skipprlake", "ingest_s3", "json", "skipprlake"),
+            ("ingest-s3-duckdb", "ingest_s3", "json", "duckdb"),
+            ("ingest-s3-csv-duckdb", "ingest_s3", "csv", "duckdb"),
+            ("ingest-s3-csv-skipprlake", "ingest_s3", "csv", "skipprlake"),
+            ("ingest-s3-avro-duckdb", "ingest_s3", "avro", "duckdb"),
+            ("ingest-s3-avro-skipprlake", "ingest_s3", "avro", "skipprlake"),
+            ("ingest-kafka-json-duckdb", "ingest_kafka", "json", "duckdb"),
+            ("ingest-kafka-avro-duckdb", "ingest_kafka", "avro", "duckdb"),
+            ("ingest-kafka-debezium-json-duckdb", "ingest_kafka", "debezium_json", "duckdb"),
+            ("ingest-parquet-duckdb", "ingest", "parquet", "duckdb"),
+            ("ingest-parquet-skipprlake", "ingest", "parquet", "skipprlake"),
+            ("ingest-parquet-clickhouse", "ingest", "parquet", "clickhouse"),
+        }
+        for name, kind, fmt, sink in expected:
+            spec = catalog["scenarios"][name]
+            self.assertEqual(spec["kind"], kind, name)
+            self.assertEqual(spec["source_format"], fmt, name)
+            self.assertEqual(spec["sink"], sink, name)
+            self.assertNotEqual(spec.get("group"), "smoke", name)
+            asserts = spec.get("asserts") or {}
+            self.assertTrue(asserts.get("bronze_count"), name)
+            self.assertTrue(asserts.get("amount_sum"), name)
+        runner = (HARNESS_DIR / "run.py").read_text(encoding="utf-8")
+        self.assertIn('kind == "ingest_s3"', runner)
+        self.assertIn('kind == "ingest_kafka"', runner)
+        self.assertNotIn("ingest_s3_skipprlake", runner)
+        workflow = (REPO_ROOT / ".github" / "workflows" / "skippr-regression.yml").read_text(encoding="utf-8")
+        self.assertIn("skippr-plugin-data-source-kafka", workflow)
+        self.assertIn("skippr-plugin-data-sink-kafka", workflow)
+        self.assertIn("skippr-plugin-data-sink-clickhouse", workflow)
+
+    def test_snapshot_ingest_cells_cover_clickhouse_kafka_and_postgres(self) -> None:
+        catalog = load_catalog()
+        json_ch = catalog["scenarios"]["ingest-a-clickhouse"]
+        self.assertEqual(json_ch["kind"], "ingest")
+        self.assertEqual(json_ch["sink"], "clickhouse")
+        self.assertEqual(json_ch.get("requires"), "docker")
+        self.assertNotEqual(json_ch.get("group"), "smoke")
+        kafka_sink = catalog["scenarios"]["ingest-file-kafka"]
+        self.assertEqual(kafka_sink["kind"], "ingest")
+        self.assertEqual(kafka_sink["sink"], "kafka")
+        self.assertEqual(kafka_sink.get("requires"), "docker")
+        pg_lake = catalog["scenarios"]["ingest-pg-snapshot-skipprlake"]
+        self.assertEqual(pg_lake["kind"], "ingest_pg_snapshot")
+        self.assertEqual(pg_lake["sink"], "skipprlake")
+        pg_ch = catalog["scenarios"]["ingest-pg-snapshot-clickhouse"]
+        self.assertEqual(pg_ch["kind"], "ingest_pg_snapshot")
+        self.assertEqual(pg_ch["sink"], "clickhouse")
+        runner = (HARNESS_DIR / "run.py").read_text(encoding="utf-8")
+        self.assertIn('kind == "ingest_pg_snapshot"', runner)
+        self.assertIn("cdc_mode: snapshot", runner)
+        self.assertIn("Clickhouse:", runner)
+        workflow = (REPO_ROOT / ".github" / "workflows" / "skippr-regression.yml").read_text(
+            encoding="utf-8"
+        )
+        for name in (
+            "ingest-a-clickhouse",
+            "ingest-file-kafka",
+            "ingest-pg-snapshot-skipprlake",
+            "ingest-pg-snapshot-clickhouse",
+            "ingest-parquet-duckdb",
+        ):
+            self.assertIn(name, workflow)
+        self.assertRegex(
+            workflow,
+            r"- scenario: ingest-parquet-duckdb\n\s+profile: flamegraph",
+        )
+        self.assertRegex(
+            workflow,
+            r"- scenario: ingest-a-clickhouse\n\s+profile: flamegraph",
+        )
+        self.assertRegex(
+            workflow,
+            r"- scenario: ingest-file-kafka\n\s+profile: flamegraph",
         )
 
     def test_every_scenario_has_typed_kind_and_requires_sync(self) -> None:
@@ -300,6 +394,24 @@ class PerfFixtureTests(unittest.TestCase):
         fixtures_dir = HARNESS_DIR / "testdata"
         self.assertFalse(fixtures_dir.exists())
 
+    def test_avro_ocf_is_object_container_file_of_exact_arrow_rows(self) -> None:
+        self.assertEqual(source_ext("avro"), "avro")
+        self.assertEqual(source_ext("json"), "json")
+        self.assertEqual(source_ext("parquet"), "parquet")
+        payload = encode_avro_ocf_bytes("exact_arrow", 3)
+        self.assertTrue(payload.startswith(b"Obj\x01"))
+        self.assertIn(EXACT_ARROW_AVRO_SCHEMA.encode("utf-8"), payload)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_avro_ocf(Path(tmp) / "events.avro", "exact_arrow", 2)
+            self.assertEqual(path.read_bytes()[:4], b"Obj\x01")
+        json_msg = kafka_payload_bytes("json", exact_arrow_record(1))
+        self.assertEqual(json_msg, b'{"id":1,"name":"user_1","amount":10}')
+        envelope = kafka_payload_bytes("debezium_json", exact_arrow_record(1))
+        self.assertIn(b'"op":"c"', envelope)
+        self.assertIn(b'"after"', envelope)
+        avro_msg = kafka_payload_bytes("avro", exact_arrow_record(4))
+        self.assertTrue(avro_msg.startswith(b"Obj\x01"))
+
 
 class FileParquetYamlTests(unittest.TestCase):
     def test_ingest_file_sink_writes_parquet_format(self) -> None:
@@ -341,6 +453,106 @@ class FileParquetYamlTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
         self.assertIn("format: csv", text)
         self.assertIn("path: /src", text)
+
+    def test_avro_file_and_s3_and_kafka_write_format(self) -> None:
+        from run import write_skippr_yml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            file_yml = Path(tmp) / "file.yml"
+            write_skippr_yml(
+                file_yml,
+                kind="ingest",
+                source_kind="File",
+                source_path="/src",
+                sink="duckdb",
+                warehouse=Path("/warehouse"),
+                flatten=False,
+                extra_source={"source_format": "avro"},
+            )
+            s3_yml = Path(tmp) / "s3.yml"
+            write_skippr_yml(
+                s3_yml,
+                kind="ingest",
+                source_kind="S3",
+                source_path="",
+                sink="skipprlake",
+                warehouse=Path("/warehouse"),
+                flatten=False,
+                extra_source={
+                    "s3_bucket": "b",
+                    "s3_prefix": "p/",
+                    "endpoint_url": "https://example",
+                    "source_format": "csv",
+                },
+            )
+            kafka_yml = Path(tmp) / "kafka.yml"
+            write_skippr_yml(
+                kafka_yml,
+                kind="ingest",
+                source_kind="Kafka",
+                source_path="",
+                sink="duckdb",
+                warehouse=Path("/warehouse"),
+                flatten=False,
+                extra_source={
+                    "brokers": "127.0.0.1:19092",
+                    "topic": "events",
+                    "group_id": "g",
+                    "source_format": "debezium_json",
+                },
+            )
+            self.assertIn("format: avro", file_yml.read_text(encoding="utf-8"))
+            s3_text = s3_yml.read_text(encoding="utf-8")
+            self.assertIn("format: csv", s3_text)
+            self.assertNotIn("format: json", s3_text)
+            kafka_text = kafka_yml.read_text(encoding="utf-8")
+            self.assertIn("format: debezium_json", kafka_text)
+            self.assertIn("mode: batch", kafka_text)
+            parquet_yml = Path(tmp) / "parquet.yml"
+            write_skippr_yml(
+                parquet_yml,
+                kind="ingest",
+                source_kind="File",
+                source_path="/src",
+                sink="clickhouse",
+                warehouse=None,
+                flatten=False,
+                extra_source={"source_format": "parquet"},
+            )
+            parquet_text = parquet_yml.read_text(encoding="utf-8")
+            self.assertIn("format: parquet", parquet_text)
+            self.assertIn("Clickhouse:", parquet_text)
+            self.assertIn("url: http://127.0.0.1:18123", parquet_text)
+            kafka_sink_yml = Path(tmp) / "kafka_sink.yml"
+            write_skippr_yml(
+                kafka_sink_yml,
+                kind="ingest",
+                source_kind="File",
+                source_path="/src",
+                sink="kafka",
+                warehouse=None,
+                flatten=False,
+                extra_source={"kafka_brokers": "127.0.0.1:19092", "kafka_topic": "events"},
+            )
+            kafka_sink_text = kafka_sink_yml.read_text(encoding="utf-8")
+            self.assertIn("brokers: 127.0.0.1:19092", kafka_sink_text)
+            self.assertIn("topic: events", kafka_sink_text)
+            self.assertIn("format: json", kafka_sink_text)
+            pg_yml = Path(tmp) / "pg.yml"
+            write_skippr_yml(
+                pg_yml,
+                kind="ingest",
+                source_kind="Postgres",
+                source_path="",
+                sink="skipprlake",
+                warehouse=Path("/warehouse"),
+                flatten=False,
+                extra_source={"port": "15434", "database": "skippr_src"},
+            )
+            pg_text = pg_yml.read_text(encoding="utf-8")
+            self.assertIn("cdc_mode: snapshot", pg_text)
+            self.assertIn("tables:\n      - events", pg_text)
+            self.assertIn("port: 15434", pg_text)
 
     def test_socket_copy_batches_ndjson_instead_of_one_line_per_ingest(self) -> None:
         from run import write_skippr_yml
@@ -681,6 +893,13 @@ class PerfSkillTests(unittest.TestCase):
         self.assertIn("duckdb-ndjson", text)
         self.assertIn("duckdb-csv", text)
         self.assertIn("ingest-csv-duckdb", text)
+        self.assertIn("ingest-avro-duckdb", text)
+        self.assertIn("ingest-s3-duckdb", text)
+        self.assertIn("ingest-kafka-json-duckdb", text)
+        self.assertIn("ingest-parquet-duckdb", text)
+        self.assertIn("ingest-a-clickhouse", text)
+        self.assertIn("ingest-file-kafka", text)
+        self.assertIn("ingest-pg-snapshot-skipprlake", text)
 
 
 class SkipprdCliTests(unittest.TestCase):
@@ -703,7 +922,8 @@ class PerfRunnerContractTests(unittest.TestCase):
         self.assertIn("log_args(env)", text)
         self.assertIn("perf-stat", text)
         self.assertIn("require_profile_outputs", text)
-        self.assertIn("mode: line", text)
+        self.assertIn("mode: batch", text)
+        self.assertNotIn("mode: line", text)
         self.assertIn("stdin_data", text)
         host = (REPO_ROOT / "src" / "runtime_plugins" / "host.rs").read_text(encoding="utf-8")
         self.assertIn("RuntimePluginStdin::Inherit", host)
@@ -711,6 +931,7 @@ class PerfRunnerContractTests(unittest.TestCase):
         self.assertIn("wrap_skippr_yml", text)
         self.assertIn("COMMAND_TIMEOUT_SECONDS", text)
         self.assertNotIn("run_cdc", text)
+        self.assertIn("run_pg_snapshot_ingest", text)
         self.assertIn("run_duckdb_ingest", text)
         self.assertIn("duckdb_ingest", text)
         self.assertNotIn('list(scenario.get("required_perf") or [])', text)

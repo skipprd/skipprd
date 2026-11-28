@@ -56,7 +56,7 @@ jobs:
           architecture_name: linux_x86
           workspace-root: skipprd
           runtime_plugin_packages_json: >-
-            ["skippr-plugin-data-source-file","skippr-plugin-data-sink-file","skippr-plugin-data-sink-duckdb","skippr-plugin-data-sink-skipprlake","skippr-plugin-data-source-postgres","skippr-plugin-data-sink-postgres","skippr-plugin-data-source-mysql","skippr-plugin-data-source-dynamodb","skippr-plugin-data-source-stdin","skippr-plugin-data-source-socket","skippr-plugin-data-source-s3","skippr-plugin-data-sink-s3"]
+            ["skippr-plugin-data-source-file","skippr-plugin-data-sink-file","skippr-plugin-data-sink-duckdb","skippr-plugin-data-sink-skipprlake","skippr-plugin-data-source-postgres","skippr-plugin-data-sink-postgres","skippr-plugin-data-source-mysql","skippr-plugin-data-source-dynamodb","skippr-plugin-data-source-stdin","skippr-plugin-data-source-socket","skippr-plugin-data-source-s3","skippr-plugin-data-sink-s3","skippr-plugin-data-source-kafka","skippr-plugin-data-sink-kafka","skippr-plugin-data-sink-clickhouse"]
 
   linux_matrix:
     name: ${{ matrix.scenario }}
@@ -79,6 +79,9 @@ jobs:
           - ingest-py-sql-compose-duckdb
           - ingest-json-parquet
           - ingest-csv-duckdb
+          - ingest-csv-skipprlake
+          - ingest-avro-duckdb
+          - ingest-avro-skipprlake
           - duckdb-ndjson
           - duckdb-csv
           - duckdb-json-array
@@ -109,6 +112,21 @@ jobs:
           - copy-stdin-file
           - copy-socket-file
           - ingest-s3-skipprlake
+          - ingest-s3-duckdb
+          - ingest-s3-csv-duckdb
+          - ingest-s3-csv-skipprlake
+          - ingest-s3-avro-duckdb
+          - ingest-s3-avro-skipprlake
+          - ingest-kafka-json-duckdb
+          - ingest-kafka-avro-duckdb
+          - ingest-kafka-debezium-json-duckdb
+          - ingest-parquet-duckdb
+          - ingest-parquet-skipprlake
+          - ingest-a-clickhouse
+          - ingest-parquet-clickhouse
+          - ingest-file-kafka
+          - ingest-pg-snapshot-skipprlake
+          - ingest-pg-snapshot-clickhouse
           - copy-s3-file
           - copy-file-s3
           - copy-s3-s3
@@ -173,7 +191,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python3 -m pip install --quiet boto3
+      - run: python3 -m pip install --quiet boto3 kafka-python
       - uses: actions/download-artifact@v4
         with:
           name: skipprd-linux_x86
@@ -264,7 +282,9 @@ jobs:
             -p skippr-plugin-data-source-dynamodb \
             -p skippr-plugin-data-sink-file \
             -p skippr-plugin-data-sink-duckdb \
-            -p skippr-plugin-data-sink-skipprlake
+            -p skippr-plugin-data-sink-skipprlake \
+            -p skippr-plugin-data-sink-clickhouse \
+            -p skippr-plugin-data-sink-kafka
           mkdir -p skipprd-linux_x86-profile runtime-plugin-binaries-linux_x86-profile
           cp target/profiling/skipprd skipprd-linux_x86-profile/skipprd
           cp target/profiling/skippr-plugin-data-source-file \
@@ -275,6 +295,8 @@ jobs:
              target/profiling/skippr-plugin-data-sink-file \
              target/profiling/skippr-plugin-data-sink-duckdb \
              target/profiling/skippr-plugin-data-sink-skipprlake \
+             target/profiling/skippr-plugin-data-sink-clickhouse \
+             target/profiling/skippr-plugin-data-sink-kafka \
              runtime-plugin-binaries-linux_x86-profile/
       - name: Install inferno
         run: |
@@ -321,6 +343,12 @@ jobs:
           - scenario: ingest-py-site-duckdb
             profile: flamegraph
           - scenario: ingest-json-parquet
+            profile: flamegraph
+          - scenario: ingest-parquet-duckdb
+            profile: flamegraph
+          - scenario: ingest-a-clickhouse
+            profile: flamegraph
+          - scenario: ingest-file-kafka
             profile: flamegraph
           - scenario: ingest-slow-flatten-duckdb
             profile: flamegraph
@@ -382,7 +410,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python3 -m pip install --quiet boto3
+      - run: python3 -m pip install --quiet boto3 kafka-python
       - uses: actions/download-artifact@v4
         with:
           name: skipprd-linux_x86-profile

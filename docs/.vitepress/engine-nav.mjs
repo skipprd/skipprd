@@ -192,6 +192,7 @@ export const engineSections = [
         collapsed: true,
         items: [
           { text: 'AMQP', link: '/connectors/outputs/amqp' },
+          { text: 'Kafka', link: '/connectors/outputs/kafka' },
           { text: 'Local file', link: '/connectors/outputs/file' },
           { text: 'Stdout', link: '/connectors/outputs/stdout' },
         ],

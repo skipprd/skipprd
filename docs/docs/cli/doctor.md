@@ -44,7 +44,7 @@ See [CLI overview](/cli/overview) for the other global flags.
 | Pipelines | At least one pipeline is configured. |
 | Sources | `data_sources` is not empty. |
 | Destinations | Always passes. A pipeline without a `data_sink` is valid: its data stays in the WAL. |
-| Each pipeline | Its `data_source`, `data_sink`, and other references point at entries that exist. |
+| Each pipeline | Its `data_source`, `data_sink`, and other references point at entries that exist, and the source `format` and `mode` are legal. |
 | Whole config | No two SkipprLake or DuckDB destinations write the same namespace. |
 | Storage mode | Reports `skipprd_el_storage_mode` for each pipeline. |
 

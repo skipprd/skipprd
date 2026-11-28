@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::str::FromStr;
 
 use serde::de::DeserializeOwned;
 use serde::ser::SerializeMap;
@@ -10,6 +11,15 @@ use crate::serdes::output_format::OutputFormat;
 
 /// Host-owned keys in a plugin YAML/JSON block. Plugins never see these.
 const HOST_PLUGIN_CONFIG_KEYS: &[&str] = &["version"];
+
+/// One JSON decode for host YAML (after `to_string`) and runtime IPC envelopes.
+pub fn decode_plugin_config_json<T: DeserializeOwned>(
+    plugin_name: &str,
+    json: &str,
+) -> Result<T, String> {
+    serde_json::from_str(json)
+        .map_err(|err| format!("Failed to decode config for plugin '{plugin_name}': {err}"))
+}
 
 pub fn config_without_host_pins(config: &Value) -> Value {
     match config {
@@ -36,10 +46,10 @@ impl PluginConfigEntry {
     }
 
     pub fn input_format(&self) -> InputFormat {
-        match self.string_field("format").as_deref() {
-            Some(value) => InputFormat::from(value),
-            None => InputFormat::default_for_source_plugin(&self.plugin_name),
-        }
+        InputFormat::for_source_plugin_yaml(
+            &self.plugin_name,
+            self.string_field("format").as_deref(),
+        )
     }
 
     pub fn resolved_output_format(
@@ -56,13 +66,23 @@ impl PluginConfigEntry {
     }
 
     pub fn format(&self, pipeline: crate::pipeline_type::PipelineType) -> String {
+        if crate::connect::DataSink::parse(&self.plugin_name)
+            == Some(crate::connect::DataSink::Kafka)
+        {
+            return match self.string_field("format").as_deref() {
+                None | Some("") => crate::serdes::kafka_format::KafkaSinkFormat::Json
+                    .as_str()
+                    .to_string(),
+                Some(raw) => crate::serdes::kafka_format::KafkaSinkFormat::from_str(raw)
+                    .map(|format| format.as_str().to_string())
+                    .unwrap_or_else(|err| err),
+            };
+        }
         if crate::connect::DataSink::parse(&self.plugin_name).is_some() {
-            return self
-                .resolved_output_format(pipeline, None)
-                .ok()
-                .flatten()
-                .map(|format| format.to_string())
-                .unwrap_or_default();
+            return match self.resolved_output_format(pipeline, None) {
+                Ok(Some(format)) => format.to_string(),
+                Ok(None) | Err(_) => String::new(),
+            };
         }
         self.input_format().as_str().to_string()
     }
@@ -86,12 +106,13 @@ impl PluginConfigEntry {
     }
 
     pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, String> {
-        serde_json::from_value(self.config_for_plugin()).map_err(|err| {
+        let json = serde_json::to_string(&self.config_for_plugin()).map_err(|err| {
             format!(
-                "Failed to decode config for plugin '{}': {}",
+                "Failed to encode config for plugin '{}': {}",
                 self.plugin_name, err
             )
-        })
+        })?;
+        decode_plugin_config_json(&self.plugin_name, &json)
     }
 
     pub fn decode_for_plugin<T: DeserializeOwned>(&self, expected: &str) -> Result<T, String> {
@@ -264,6 +285,22 @@ mod tests {
     }
 
     #[test]
+    fn file_s3_sftp_parquet_yaml_stays_on_disk_parquet() {
+        for plugin in ["File", "S3", "Sftp"] {
+            let entry = PluginConfigEntry {
+                plugin_name: plugin.to_string(),
+                config: serde_json::json!({ "format": "parquet" }),
+            };
+            assert_eq!(entry.input_format(), InputFormat::Parquet, "{plugin}");
+            assert_eq!(
+                InputFormat::ingest_wire_for_plugin(plugin, entry.input_format()),
+                InputFormat::ArrowIpc,
+                "{plugin}"
+            );
+        }
+    }
+
+    #[test]
     fn omitted_otlp_format_is_arrow_ipc() {
         let entry = PluginConfigEntry {
             plugin_name: "Otlp".to_string(),
@@ -278,6 +315,28 @@ mod tests {
             entry.format(crate::pipeline_type::PipelineType::Ingest),
             "arrow_ipc"
         );
+    }
+
+    #[test]
+    fn relational_yaml_format_json_is_rejected() {
+        for plugin in [
+            "Postgres",
+            "Mysql",
+            "Mssql",
+            "DeltaLake",
+            "Clickhouse",
+            "Motherduck",
+            "Redshift",
+        ] {
+            let entry = PluginConfigEntry {
+                plugin_name: plugin.to_string(),
+                config: serde_json::json!({ "format": "json" }),
+            };
+            let err = InputFormat::reject_unpinned_yaml(&entry.plugin_name, &entry.config)
+                .expect_err(plugin);
+            assert!(err.contains("arrow_ipc"), "{plugin}: {err}");
+            assert_eq!(entry.input_format(), InputFormat::ArrowIpc, "{plugin}");
+        }
     }
 
     #[test]
@@ -348,6 +407,66 @@ mod tests {
             .resolved_output_format(crate::pipeline_type::PipelineType::Ingest, None)
             .unwrap_err();
         assert!(err.contains("does not support format 'jsonl'"));
+    }
+
+    #[test]
+    fn kafka_host_wire_follows_source_format() {
+        for (format, expected) in [
+            ("json", InputFormat::Json),
+            ("debezium_json", InputFormat::Json),
+            ("debezium_avro", InputFormat::Json),
+            ("avro", InputFormat::Avro),
+            ("csv", InputFormat::Csv),
+            ("xml", InputFormat::Xml),
+        ] {
+            let entry = PluginConfigEntry {
+                plugin_name: "Kafka".to_string(),
+                config: serde_json::json!({ "format": format }),
+            };
+            assert_eq!(entry.input_format(), expected, "{format}");
+        }
+        let omitted = PluginConfigEntry {
+            plugin_name: "Kafka".to_string(),
+            config: serde_json::json!({}),
+        };
+        assert_eq!(omitted.input_format(), InputFormat::Json);
+        let prod = include_str!("plugin_config.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(prod.contains("InputFormat::for_source_plugin_yaml"));
+        assert!(!prod.contains("if self.plugin_name == \"Kafka\""));
+        assert!(prod.contains("decode_plugin_config_json"));
+        assert!(!prod.contains("serde_json::from_value(config)"));
+    }
+
+    #[test]
+    fn kafka_sink_metrics_format_is_kafka_sink_format() {
+        let avro = PluginConfigEntry {
+            plugin_name: crate::plugins::cdc::sink_capabilities::KAFKA
+                .name
+                .to_string(),
+            config: serde_json::json!({ "format": "avro" }),
+        };
+        assert_eq!(
+            avro.format(crate::pipeline_type::PipelineType::Ingest),
+            "avro"
+        );
+        assert_eq!(
+            avro.resolved_output_format(crate::pipeline_type::PipelineType::Ingest, None)
+                .unwrap(),
+            Some(OutputFormat::Jsonl)
+        );
+        let omitted = PluginConfigEntry {
+            plugin_name: crate::plugins::cdc::sink_capabilities::KAFKA
+                .name
+                .to_string(),
+            config: serde_json::json!({}),
+        };
+        assert_eq!(
+            omitted.format(crate::pipeline_type::PipelineType::Ingest),
+            "json"
+        );
     }
 
     #[test]

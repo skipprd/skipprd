@@ -287,14 +287,16 @@ fn flatten_schema_arrow_uses_core_coerce_json() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ingest_work.rs");
     let src = std::fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
-    let cdc = src
-        .find("cannot carry CDC row sidecars")
-        .expect("schema'd CDC sidecar panic must exist");
-    let window = &src[cdc..cdc.saturating_add(2500).min(src.len())];
     assert!(
-        window.contains("if flatten {"),
-        "flatten arm must follow schema'd CDC guard: {window}"
+        src.contains("fn schema_arrow_cdc_sidecars"),
+        "schema Arrow ingest must zip CDC sidecars by row count"
     );
+    assert!(
+        !src.contains("cannot carry CDC row sidecars"),
+        "Arrow IPC snapshot batches may carry Snapshot sidecars"
+    );
+    let flatten = src.find("if flatten {").expect("flatten arm must exist");
+    let window = &src[flatten..flatten.saturating_add(2500).min(src.len())];
     assert!(
         window.contains("coerced_batches_to_json_values"),
         "flatten + schema'd must coerce then JSON: {window}"

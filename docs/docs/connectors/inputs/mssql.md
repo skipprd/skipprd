@@ -105,15 +105,15 @@ export MSSQL_CONNECTION_STRING="server=tcp:127.0.0.1,1433;database=master;user i
 |---|---|---|---|
 | `connection_string` | `${ENV}` reference | Required | ADO.NET-style connection string: `server=tcp:<host>,<port>;database=<db>;user id=<login>;password=<password>`. |
 | `tables` | list of strings | every base table in the database | Tables to read, as `schema.table`, or `table` for the `dbo` schema. |
-| `batch_size_rows` | integer | `10000` | Rows per batch handed to Skipprd. |
+| `batch_size_rows` | integer | `10000` | Rows per snapshot chunk. YAML may lower this; it cannot raise the ceiling. |
 | `query_timeout_seconds` | integer | none | Not used by this source. |
-| `format` | string | `json` | Leave unset. Rows are always sent as JSON. |
+| `format` | string | `arrow_ipc` | Leave unset, or set `arrow_ipc`. Any other value is rejected. Rows are sent as Arrow IPC. |
 | `batch_size_bytes` | integer | none | Not used by this source. |
 | `batch_size_seconds` | integer | none | Not used by this source. |
 
 ## What gets synced
 
-**Tables.** The tables in `tables`, or every base table in `INFORMATION_SCHEMA.TABLES` when you omit it. Views are not included in discovery. Skipprd reads each table with one `SELECT *` and holds the result in memory before writing it, so size the machine for your largest table.
+**Tables.** The tables in `tables`, or every base table in `INFORMATION_SCHEMA.TABLES` when you omit it. Views are not included in discovery. Skipprd streams each table in batches of 10,000 rows and, when the table has a single integer primary key, splits that key into ranges scanned on one connection inside `SET TRANSACTION ISOLATION LEVEL SNAPSHOT`. A large table does not sit in memory as one `SELECT *`.
 
 **Table names.** Each source table lands in a destination table named after the table alone, without the schema: `dbo.customers` becomes `customers`. Skipprd lowercases names and replaces characters other than letters, digits, and `_` with `_`. Tables with the same name in different schemas land in the same destination table, so split them across pipelines if you need them apart.
 
@@ -121,21 +121,20 @@ export MSSQL_CONNECTION_STRING="server=tcp:127.0.0.1,1433;database=master;user i
 
 | SQL Server type | Arrives as |
 |---|---|
-| `tinyint`, `smallint`, `int`, `bigint`, `real`, `float` | number |
-| `decimal`, `numeric` | string with the column's scale, for example `"120.50"` |
-| `money`, `smallmoney` | string with four decimal places, for example `"9.9900"` |
+| `tinyint`, `smallint`, `int`, `bigint` | integer |
+| `real`, `float` | number |
+| `decimal`, `numeric`, `money`, `smallmoney` | decimal |
 | `bit` | boolean |
 | `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml` | string |
 | `uniqueidentifier` | string |
-| `date` | string, `YYYY-MM-DD` |
-| `time` | string, `HH:MM:SS` with fractional seconds |
-| `datetime`, `datetime2`, `smalldatetime` | string, `YYYY-MM-DDTHH:MM:SS` with fractional seconds, no time zone |
-| `datetimeoffset` | string in RFC 3339 with the offset, for example `2025-01-03T09:15:00+01:00` |
-| `binary`, `varbinary`, `image` | array of byte values |
+| `date` | date |
+| `time` | string |
+| `datetime`, `datetime2`, `smalldatetime`, `datetimeoffset` | timestamp |
+| `binary`, `varbinary`, `image` | binary |
 
-Decimal values arrive as strings so no precision is lost. Run `skipprd discover` to infer column types; see [Schema discovery and evolution](/concepts/schema).
+Run `skipprd discover` to infer column types; see [Schema discovery and evolution](/concepts/schema).
 
-**Incremental behaviour.** Skipprd records each table as loaded once its rows are durably written. Later runs skip it, even if rows changed. To reload the database, run the source under a new pipeline name, which starts with fresh progress.
+**Incremental behaviour.** Skipprd records each snapshot chunk as loaded once its rows are durably written. Later runs skip those chunks, even if rows changed. To reload the database, run the source under a new pipeline name, which starts with fresh progress.
 
 **Deletes.** Not captured.
 

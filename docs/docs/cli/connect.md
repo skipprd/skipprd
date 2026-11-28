@@ -92,7 +92,7 @@ Kinds are the connector name in lowercase with hyphens. Most are what you expect
 
 | Role | Kinds |
 |---|---|
-| `data-sink` | `amqp`, `athena`, `athena-iceberg`, `azure-blob`, `bigquery`, `clickhouse`, `databricks`, `duckdb`, `file`, `gcs`, `motherduck`, `postgres`, `redshift`, `s3`, `sftp`, `skippr-lake`, `snowflake`, `stdout`, `synapse` |
+| `data-sink` | `amqp`, `athena`, `athena-iceberg`, `azure-blob`, `bigquery`, `clickhouse`, `databricks`, `duckdb`, `file`, `gcs`, `kafka`, `motherduck`, `postgres`, `redshift`, `s3`, `sftp`, `skippr-lake`, `snowflake`, `stdout`, `synapse` |
 
 Source kinds with names you might not guess: `mssql` (SQL Server), `delta-lake`, `linked-in-ads`, `sum-up`, `ad-roll-ads`, `x-ads`, `google-analytics` (GA4).
 

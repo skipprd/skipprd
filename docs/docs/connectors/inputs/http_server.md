@@ -1,6 +1,6 @@
 ---
 title: HTTP server source
-description: Run an HTTP endpoint in Skipprd that accepts POSTed JSON, CSV, or XML and lands each request body as records.
+description: Run an HTTP endpoint in Skipprd that accepts POSTed JSON, CSV, XML, or Avro and lands each request body as records.
 ---
 
 # HTTP server source
@@ -106,7 +106,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 | `listen_address` | string | `0.0.0.0:8080` | Address and port to listen on. Use `127.0.0.1:8080` to accept only local senders, for example behind a reverse proxy on the same host. |
 | `path` | string | `/` | URL path that accepts `POST` requests. |
 | `auth_token` | secret | — | Bearer token as a `${NAME}` reference. When set, requests must send `Authorization: Bearer <token>`. When unset, the endpoint accepts any request. |
-| `format` | string | `json` | How each request body is parsed: `json`, `csv`, or `xml`. |
+| `format` | string | `json` | How each request body is parsed: `json`, `csv`, `xml`, or `avro`. |
 | `batch_size_bytes` | integer | — | Not used by this connector. Each request is written individually; tune landing batches with the pipeline [buffer thresholds](/configuration/buffering). |
 | `batch_size_seconds` | integer | — | Not used by this connector. |
 
@@ -118,7 +118,7 @@ To load the data into a warehouse, add a destination to the pipeline. See [Desti
 
 ## What gets synced
 
-**Records.** Each request body is parsed with `format`. With the default `format: json`, a JSON object becomes one record, a JSON array becomes one record per element, and newline-delimited JSON becomes one record per line. Headers, query strings, and the sender's address are not captured. For `csv`, include the header row in every request.
+**Records.** Each request body is parsed with `format`. With the default `format: json`, a JSON object becomes one record, a JSON array becomes one record per element, and newline-delimited JSON becomes one record per line. Headers, query strings, and the sender's address are not captured. For `csv`, include the header row in every request. With `format: avro`, the body is an Avro Object Container File.
 
 **Namespace.** All records land in the namespace `http_server`.
 

@@ -220,6 +220,11 @@ impl FlushBudgetPolicyState {
     }
 }
 
+/// Published native `sink_sessions` floor. Tuner, flush budget, and host share this.
+pub const SINK_SESSIONS_MIN: usize = 2;
+/// Published native `sink_sessions` ceiling (`memory_gib / 2`, then this clamp).
+pub const SINK_SESSIONS_MAX: usize = 16;
+
 /// One immutable generation of every concurrency limit used by the flush pipeline.
 ///
 /// The scheduler reads this value once per cycle. The atomics in `metrics::counters`
@@ -273,24 +278,23 @@ impl FlushBudgetCaps {
             .unwrap_or(num_cpus)
             .clamp(1, 128);
         let sink_sessions = memory_gib
-            .map(|gib| (gib / 4).max(1))
-            .unwrap_or(2)
-            .min((num_cpus / 4).clamp(2, 16));
+            .map(|gib| (gib / 2).clamp(SINK_SESSIONS_MIN, SINK_SESSIONS_MAX))
+            .unwrap_or(SINK_SESSIONS_MIN);
         let upload_sessions = memory_gib
             .map(|gib| gib.saturating_mul(2))
             .unwrap_or(4)
             .min(num_cpus.saturating_mul(2).clamp(4, 256));
         let multipart_parts = memory_gib
-            .map(|gib| (gib / 16).clamp(1, 8))
-            .unwrap_or(2)
-            .min((num_cpus / 8).clamp(2, 8));
+            .map(|gib| (gib / 4).clamp(2, 8))
+            .unwrap_or(4)
+            .min(num_cpus.clamp(2, 8));
         let catalog_operations = (num_cpus / 8).clamp(2, 16);
 
         Self {
             num_cpus,
             scheduler_jobs,
             decode_jobs,
-            sink_sessions: sink_sessions.max(1),
+            sink_sessions: sink_sessions.max(SINK_SESSIONS_MIN),
             upload_sessions: upload_sessions.max(1),
             multipart_parts: multipart_parts.max(1),
             catalog_operations,
@@ -356,7 +360,7 @@ fn with_compact_width(
         FlushBudgetSnapshot {
             scheduler_jobs: cpu_jobs.max(1),
             decode_jobs: cpu_jobs.min(caps.decode_jobs).max(1),
-            sink_sessions: caps.sink_sessions.max(1),
+            sink_sessions: caps.sink_sessions.max(SINK_SESSIONS_MIN),
             upload_sessions: caps.upload_sessions.max(1),
             multipart_parts: caps.multipart_parts.max(1),
             catalog_operations: caps.catalog_operations.max(1),
@@ -370,7 +374,9 @@ fn with_compact_width(
 fn cap_snapshot(mut snapshot: FlushBudgetSnapshot, caps: FlushBudgetCaps) -> FlushBudgetSnapshot {
     snapshot.scheduler_jobs = snapshot.scheduler_jobs.clamp(1, caps.scheduler_jobs.max(1));
     snapshot.decode_jobs = snapshot.decode_jobs.clamp(1, caps.decode_jobs.max(1));
-    snapshot.sink_sessions = snapshot.sink_sessions.clamp(1, caps.sink_sessions.max(1));
+    snapshot.sink_sessions = snapshot
+        .sink_sessions
+        .clamp(SINK_SESSIONS_MIN, caps.sink_sessions.max(SINK_SESSIONS_MIN));
     snapshot.upload_sessions = snapshot
         .upload_sessions
         .clamp(1, caps.upload_sessions.max(1));
@@ -409,7 +415,7 @@ fn multiplicative_backoff(snapshot: FlushBudgetSnapshot) -> FlushBudgetSnapshot 
     FlushBudgetSnapshot {
         scheduler_jobs: (snapshot.scheduler_jobs / 2).max(1),
         decode_jobs: (snapshot.decode_jobs / 2).max(1),
-        sink_sessions: (snapshot.sink_sessions / 2).max(1),
+        sink_sessions: (snapshot.sink_sessions / 2).max(SINK_SESSIONS_MIN),
         upload_sessions: (snapshot.upload_sessions / 2).max(1),
         multipart_parts: (snapshot.multipart_parts / 2).max(1),
         catalog_operations: (snapshot.catalog_operations / 2).max(1),
@@ -419,7 +425,7 @@ fn multiplicative_backoff(snapshot: FlushBudgetSnapshot) -> FlushBudgetSnapshot 
 
 fn multiplicative_sink_upload_backoff(snapshot: FlushBudgetSnapshot) -> FlushBudgetSnapshot {
     FlushBudgetSnapshot {
-        sink_sessions: (snapshot.sink_sessions / 2).max(1),
+        sink_sessions: (snapshot.sink_sessions / 2).max(SINK_SESSIONS_MIN),
         upload_sessions: (snapshot.upload_sessions / 2).max(1),
         multipart_parts: (snapshot.multipart_parts / 2).max(1),
         catalog_operations: (snapshot.catalog_operations / 2).max(1),
@@ -431,7 +437,10 @@ fn additive_idle_decrease(snapshot: FlushBudgetSnapshot) -> FlushBudgetSnapshot 
     FlushBudgetSnapshot {
         scheduler_jobs: snapshot.scheduler_jobs.saturating_sub(1).max(1),
         decode_jobs: snapshot.decode_jobs.saturating_sub(1).max(1),
-        sink_sessions: snapshot.sink_sessions.saturating_sub(1).max(1),
+        sink_sessions: snapshot
+            .sink_sessions
+            .saturating_sub(1)
+            .max(SINK_SESSIONS_MIN),
         upload_sessions: snapshot.upload_sessions.saturating_sub(1).max(1),
         multipart_parts: snapshot.multipart_parts.saturating_sub(1).max(1),
         catalog_operations: snapshot.catalog_operations.saturating_sub(1).max(1),
@@ -814,21 +823,6 @@ fn caps_from_env(
     caps.scheduler_jobs = caps.scheduler_jobs.min(wal_cap);
     caps.decode_jobs = caps.decode_jobs.min(wal_cap);
 
-    let per_sink_cap = min_env_caps(
-        caps.sink_sessions,
-        &["WAL_COMPACTIONS_PER_SINK_MAX", "WAL_COMPACTIONS_PER_SINK"],
-        log_deprecation,
-    );
-    let runtime_session_cap = min_env_caps(
-        caps.sink_sessions,
-        &["RUNTIME_SINK_SESSION_TARGET", "RUNTIME_SINK_SESSION_BUDGET"],
-        false,
-    );
-    caps.sink_sessions = caps
-        .sink_sessions
-        .min(per_sink_cap)
-        .min(runtime_session_cap);
-
     let upload_cap = min_env_caps(
         caps.upload_sessions,
         &["UPLOAD_CONCURRENCY_MAX", "UPLOAD_CONCURRENCY"],
@@ -897,6 +891,7 @@ fn publish_compatibility_mirrors(
     counters::FLUSH_BUDGET_SOURCE_BYTES_PER_SEC.store(source_bytes_per_sec, Ordering::Relaxed);
     counters::FLUSH_BUDGET_WAL_WRITE_BYTES_PER_SEC
         .store(wal_write_bytes_per_sec, Ordering::Relaxed);
+    crate::catalog_budget::set_process_catalog_operation_budget(snapshot.catalog_operations);
 }
 
 fn memory_signals() -> (Option<u64>, Option<u64>, Option<u64>) {
@@ -1019,13 +1014,6 @@ pub fn apply_env_caps() {
             state.caps,
         ),
     );
-
-    if let Ok(v) = Config::getenv("S3_DOWNLOAD_CONCURRENCY", "").parse::<usize>() {
-        if v > 0 {
-            crate::metrics::counters::S3_DOWNLOAD_CONCURRENCY_TARGET
-                .store(v.clamp(8, 512), Ordering::Relaxed);
-        }
-    }
 }
 
 pub fn current_flush_budget() -> FlushBudgetSnapshot {
@@ -1904,7 +1892,10 @@ mod tuning_tests {
         signals.oldest_sink_write_ms = Some(super::HIGH_SINK_WRITE_AGE_MS);
         let next = decide(before, caps(), signals);
         assert_eq!(next.reason, BudgetReason::SinkWriteAge);
-        assert_eq!(next.sink_sessions, (before.sink_sessions / 2).max(1));
+        assert_eq!(
+            next.sink_sessions,
+            (before.sink_sessions / 2).max(super::SINK_SESSIONS_MIN)
+        );
         assert_eq!(next.upload_sessions, (before.upload_sessions / 2).max(1));
         assert_eq!(next.scheduler_jobs, before.scheduler_jobs);
 
@@ -2020,15 +2011,10 @@ mod tuning_tests {
 
     #[test]
     #[serial]
-    fn legacy_env_values_are_hard_upper_bounds() {
+    fn caps_from_env_mins_scheduler_upload_and_catalog() {
         const NAMES: &[&str] = &[
             "WAL_COMPACTION_CONCURRENCY_MAX",
             "WAL_COMPACTION_CONCURRENCY",
-            "WAL_COMPACTIONS_PER_SINK_MAX",
-            "WAL_COMPACTIONS_PER_SINK",
-            "RUNTIME_SINK_CONNECTION_POOL_SIZE",
-            "RUNTIME_SINK_SESSION_TARGET",
-            "RUNTIME_SINK_SESSION_BUDGET",
             "UPLOAD_CONCURRENCY_MAX",
             "UPLOAD_CONCURRENCY",
             "ATHENA_GLUE_CP_MAX",
@@ -2037,10 +2023,6 @@ mod tuning_tests {
         let _guard = EnvGuard::clear(NAMES);
         std::env::set_var("WAL_COMPACTION_CONCURRENCY_MAX", "9");
         std::env::set_var("WAL_COMPACTION_CONCURRENCY", "7");
-        std::env::set_var("WAL_COMPACTIONS_PER_SINK_MAX", "5");
-        std::env::set_var("WAL_COMPACTIONS_PER_SINK", "3");
-        std::env::set_var("RUNTIME_SINK_CONNECTION_POOL_SIZE", "4");
-        std::env::set_var("RUNTIME_SINK_SESSION_TARGET", "2");
         std::env::set_var("UPLOAD_CONCURRENCY_MAX", "10");
         std::env::set_var("UPLOAD_CONCURRENCY", "6");
         std::env::set_var("ATHENA_GLUE_CP_MAX", "5");
@@ -2049,10 +2031,29 @@ mod tuning_tests {
         let caps = caps_from_env(64, Some(128 * GIB), false);
         assert_eq!(caps.scheduler_jobs, 7);
         assert_eq!(caps.decode_jobs, 7);
-        assert_eq!(caps.sink_sessions, 2);
+        assert_eq!(caps.sink_sessions, 16);
         assert_eq!(caps.upload_sessions, 6);
         assert_eq!(caps.multipart_parts, 6);
         assert_eq!(caps.catalog_operations, 3);
+        let caps_fn = include_str!("tuner.rs")
+            .split("fn caps_from_env")
+            .nth(1)
+            .expect("caps_from_env")
+            .split("fn seed_budget")
+            .next()
+            .expect("seed_budget");
+        assert!(!caps_fn.contains("WAL_COMPACTIONS_PER_SINK"));
+        assert!(!caps_fn.contains("RUNTIME_SINK"));
+        let publish = include_str!("tuner.rs")
+            .split("fn publish_compatibility_mirrors")
+            .nth(1)
+            .expect("publish_compatibility_mirrors")
+            .split("fn memory_signals")
+            .next()
+            .expect("memory_signals");
+        assert!(
+            publish.contains("set_process_catalog_operation_budget(snapshot.catalog_operations)")
+        );
     }
 
     #[test]
@@ -2070,7 +2071,7 @@ mod tuning_tests {
         let minimum = FlushBudgetSnapshot {
             scheduler_jobs: 1,
             decode_jobs: 1,
-            sink_sessions: 1,
+            sink_sessions: super::SINK_SESSIONS_MIN,
             upload_sessions: 1,
             multipart_parts: 1,
             catalog_operations: 1,
@@ -2079,6 +2080,60 @@ mod tuning_tests {
         let mut signals = healthy_drain();
         signals.s3_retries = 1;
         assert_eq!(decide(minimum, caps(), signals), minimum);
+    }
+
+    #[test]
+    fn published_sink_sessions_never_drop_below_floor() {
+        let caps = caps();
+        let at_floor = FlushBudgetSnapshot {
+            sink_sessions: super::SINK_SESSIONS_MIN,
+            ..current()
+        };
+        let mut signals = healthy_drain();
+        signals.oldest_sink_write_ms = Some(super::HIGH_SINK_WRITE_AGE_MS);
+        let next = decide(at_floor, caps, signals);
+        assert_eq!(next.sink_sessions, super::SINK_SESSIONS_MIN);
+
+        let below = FlushBudgetSnapshot {
+            sink_sessions: 1,
+            ..current()
+        };
+        assert_eq!(
+            super::cap_snapshot(below, caps).sink_sessions,
+            super::SINK_SESSIONS_MIN
+        );
+        assert_eq!(
+            super::multiplicative_backoff(at_floor).sink_sessions,
+            super::SINK_SESSIONS_MIN
+        );
+        assert_eq!(
+            super::additive_idle_decrease(at_floor).sink_sessions,
+            super::SINK_SESSIONS_MIN
+        );
+    }
+
+    #[test]
+    fn four_vcpu_16_gib_uses_four_multipart_parts() {
+        let caps = FlushBudgetCaps::for_machine(4, Some(16 * GIB));
+        assert_eq!(caps.multipart_parts, 4);
+        assert_eq!(caps.sink_sessions, 8);
+        let eight = FlushBudgetCaps::for_machine(8, Some(32 * GIB));
+        assert_eq!(eight.multipart_parts, 8);
+        assert_eq!(eight.sink_sessions, 16);
+        let small = FlushBudgetCaps::for_machine(2, Some(8 * GIB));
+        assert_eq!(small.multipart_parts, 2);
+        assert_eq!(small.sink_sessions, 4);
+        let unknown_memory = FlushBudgetCaps::for_machine(8, None);
+        assert_eq!(unknown_memory.sink_sessions, 2);
+        let caps_src = include_str!("tuner.rs")
+            .split("fn for_machine")
+            .nth(1)
+            .expect("for_machine")
+            .split("let upload_sessions")
+            .next()
+            .expect("upload_sessions");
+        assert!(caps_src.contains("SINK_SESSIONS_MIN"));
+        assert!(!caps_src.contains("unwrap_or(4)"));
     }
 
     #[test]

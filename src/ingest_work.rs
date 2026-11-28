@@ -1073,6 +1073,8 @@ fn ingest_schema_arrow_batches(
         .namespace
         .clone()
         .unwrap_or_else(|| pipeline_name.clone());
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    let cdc_rows = schema_arrow_cdc_sidecars(ingest_batch.cdc_rows(), total_rows)?;
     let offset_pos = ingest_batch.offset_pos.unwrap_or_else(|| {
         batches
             .iter()
@@ -1083,6 +1085,9 @@ fn ingest_schema_arrow_batches(
     if !should_ingest_at_offset(offset_snapshot, is_cdc_batch, track_position, offset_pos) {
         return Ok(());
     }
+    let mut cdc_row_buf: HashMap<IngestPartitionKey, Vec<crate::plugins::cdc::WalRowMeta>> =
+        HashMap::new();
+    let mut cdc_offset = 0usize;
     for batch in batches {
         let coerced = crate::ingest::schema_arrow::coerce_record_batch_to_skippr(
             &batch,
@@ -1117,6 +1122,7 @@ fn ingest_schema_arrow_batches(
             crate::buffer::BufferChunker::event_time_bucket(config, event_time)
         });
         let schema_hash = resolve_partition_schema(config, &skpr_namespace, schema_hash_cache);
+        let row_count = coerced.num_rows();
         let key = track_partition_offset_with_schema(
             buf,
             primary_sink_ref,
@@ -1129,15 +1135,65 @@ fn ingest_schema_arrow_batches(
             None,
             &mut HashMap::new(),
         );
+        if let Some(all) = cdc_rows {
+            for meta in &all[cdc_offset..cdc_offset.saturating_add(row_count)] {
+                push_cdc_row_meta(&mut cdc_row_buf, &key, meta.clone());
+            }
+            cdc_offset = cdc_offset.saturating_add(row_count);
+        }
         if let crate::buffer::segment_file::WalPayload::Arrow(ref mut existing) =
             buf.get_mut(&key).expect("tracked").payload
         {
             existing.push(coerced);
         }
-        *i = i.saturating_add(batch.num_rows() as u64);
+        let ingested = batch.num_rows() as u64;
+        ingest_profile::add_exact_arrow_rows(ingested);
+        *i = i.saturating_add(ingested);
         *j = j.saturating_add(batch.num_rows() as i32);
     }
+    for (key, rows) in cdc_row_buf {
+        if let Some(entry) = buf.get_mut(&key) {
+            match entry.cdc_rows.as_mut() {
+                Some(existing) => existing.extend(rows),
+                None => entry.cdc_rows = Some(rows),
+            }
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod schema_arrow_profile_tests {
+    #[test]
+    fn schema_arrow_ingest_counts_exact_arrow_rows() {
+        let src = include_str!("ingest_work.rs");
+        let body = src
+            .split("fn ingest_schema_arrow_batches(")
+            .nth(1)
+            .expect("ingest_schema_arrow_batches")
+            .split("fn schema_arrow_cdc_sidecars(")
+            .next()
+            .expect("schema_arrow_cdc_sidecars");
+        assert!(
+            body.contains("ingest_profile::add_exact_arrow_rows(ingested)"),
+            "Arrow IPC / parquet / avro ingest must count exact_arrow_rows"
+        );
+    }
+}
+
+fn schema_arrow_cdc_sidecars(
+    cdc_rows: Option<&[crate::plugins::cdc::WalRowMeta]>,
+    total_rows: usize,
+) -> Result<Option<&[crate::plugins::cdc::WalRowMeta]>, String> {
+    match cdc_rows {
+        None => Ok(None),
+        Some(rows) if rows.len() == total_rows => Ok(Some(rows)),
+        Some(rows) => Err(format!(
+            "CDC row metadata has {} entries but schema Arrow batch has {} rows",
+            rows.len(),
+            total_rows
+        )),
+    }
 }
 
 fn schema_arrow_json_row(
@@ -1153,6 +1209,29 @@ fn schema_arrow_json_row(
     Ok(values
         .pop()
         .unwrap_or_else(|| Value::Object(Default::default())))
+}
+
+/// Live log CDC (insert/update/delete) bypasses Closed so the same partition
+/// can keep advancing. Snapshot sidecars do not: they are immutable chunks.
+fn pipeline_input_format(config: &Config) -> Result<InputFormat, String> {
+    config.get_pipeline_input_plugin_config().map(|plugin| {
+        InputFormat::ingest_wire_for_plugin(&plugin.plugin_name, plugin.input_format())
+    })
+}
+
+fn cdc_log_batch(cdc_rows: Option<&[crate::plugins::cdc::WalRowMeta]>) -> bool {
+    cdc_rows
+        .map(|rows| {
+            rows.iter()
+                .any(|row| !matches!(row.mutation, crate::plugins::cdc::MutationKind::Snapshot))
+        })
+        .unwrap_or(false)
+}
+
+/// Line-position gating is for live log CDC and explicit offset_pos. Snapshot
+/// sidecars use Closed chunk skip, not line comparison.
+fn track_offset_position(is_cdc_batch: bool, offset_pos: Option<u64>) -> bool {
+    is_cdc_batch || offset_pos.is_some()
 }
 
 fn should_ingest_at_offset(
@@ -2494,11 +2573,7 @@ impl Ingest {
             }
             RuntimeExecutionMode::Discover => 1,
         };
-        let num_cpus = Config::getenv("INGEST_THREADS", "")
-            .parse::<usize>()
-            .ok()
-            .filter(|v| *v > 0)
-            .unwrap_or(default_threads);
+        let num_cpus = Config::ingest_threads_or(default_threads);
 
         info!("Starting with {} optimized threads for ingest", num_cpus);
 
@@ -2862,22 +2937,32 @@ impl Ingest {
                     let pipeline_metadata_arc = METADATA.load();
                     let mut pipeline_metadata: PipelineMetadata =
                         pipeline_metadata_arc.as_ref().clone();
-                    let format = match config.get_pipeline_input_plugin_config() {
-                        Ok(plugin) => plugin.input_format(),
-                        Err(_) => Default::default(),
-                    };
-
                     let mut count: u64 = 0;
 
                     let first_task_datas = ingest_batches.tasks.first().map(|t| &t.datas);
-                    for data in first_task_datas.into_iter().flat_map(|d| d.iter()) {
-                        let batch_ns = ingest_dest_namespace(config, data.namespace.as_deref());
-                        if format.is_schema_arrow() {
-                            if let Ok(DecodedIngest::Arrow(batches)) =
-                                decode_ingest(config, format, &data.data)
-                            {
-                                if let Some(batch) = batches.first() {
-                                    if let Ok(derived) =
+                    match pipeline_input_format(config) {
+                        Err(err) => {
+                            error!("discover input format: {err}");
+                            for task in ingest_batches.tasks.iter() {
+                                if task.submit_id != 0 {
+                                    crate::buffer::wal_writer::fail_request(
+                                        task.submit_id,
+                                        err.clone(),
+                                    );
+                                }
+                            }
+                            return self.throughput_metrics();
+                        }
+                        Ok(format) => {
+                            for data in first_task_datas.into_iter().flat_map(|d| d.iter()) {
+                                let batch_ns =
+                                    ingest_dest_namespace(config, data.namespace.as_deref());
+                                if format.is_schema_arrow() {
+                                    if let Ok(DecodedIngest::Arrow(batches)) =
+                                        decode_ingest(config, format, &data.data)
+                                    {
+                                        if let Some(batch) = batches.first() {
+                                            if let Ok(derived) =
                                         crate::ingest::schema_arrow::metadata_for_arrow_schema(
                                             &batch.schema(),
                                         )
@@ -2887,24 +2972,26 @@ impl Ingest {
                                             .insert(batch_ns.clone(), derived);
                                         count = count.saturating_add(batch.num_rows() as u64);
                                     }
+                                        }
+                                    }
+                                } else if let Ok(mut text) = String::from_utf8(data.data.clone()) {
+                                    count += self.analyse_schema.infer_json_schema(
+                                        config,
+                                        &mut text,
+                                        Some(max_records),
+                                        &mut pipeline_metadata.metadata,
+                                        Some(batch_ns.as_str()),
+                                    );
+                                }
+
+                                {
+                                    *NUM_ANALYSED_RECORDS.write() += count;
+                                }
+
+                                if *NUM_ANALYSED_RECORDS.read() >= max_records {
+                                    break;
                                 }
                             }
-                        } else if let Ok(mut text) = String::from_utf8(data.data.clone()) {
-                            count += self.analyse_schema.infer_json_schema(
-                                config,
-                                &mut text,
-                                Some(max_records),
-                                &mut pipeline_metadata.metadata,
-                                Some(batch_ns.as_str()),
-                            );
-                        }
-
-                        {
-                            *NUM_ANALYSED_RECORDS.write() += count;
-                        }
-
-                        if *NUM_ANALYSED_RECORDS.read() >= max_records {
-                            break;
                         }
                     }
 
@@ -3203,9 +3290,15 @@ impl Ingest {
     ) {
         let profile = crate::metrics::copy_profile::enabled();
         let batch_started = profile.then(Instant::now);
-        let format = match config.get_pipeline_input_plugin_config() {
-            Ok(plugin) => plugin.input_format(),
-            Err(_) => Default::default(),
+        let format = match pipeline_input_format(config) {
+            Ok(format) => format,
+            Err(err) => {
+                error!("copy input format: {err}");
+                if submit_id != 0 {
+                    crate::buffer::wal_writer::fail_request(submit_id, err);
+                }
+                return;
+            }
         };
         let transform_snap = IngestTransformSnapshot::capture(config);
         let primary_sink_ref = config.get_pipeline_output_sink_ref();
@@ -3702,9 +3795,15 @@ impl Ingest {
         let mut dl_records: Vec<DeadletterRecord> = Vec::new();
         let mut dl_offsets: HashMap<OffsetKey, u64> = HashMap::new();
 
-        let format = match config.get_pipeline_input_plugin_config() {
-            Ok(plugin) => plugin.input_format(),
-            Err(_) => Default::default(),
+        let format = match pipeline_input_format(config) {
+            Ok(format) => format,
+            Err(err) => {
+                error!("ingest input format: {err}");
+                if submit_id != 0 {
+                    crate::buffer::wal_writer::fail_request(submit_id, err);
+                }
+                return;
+            }
         };
 
         let entity_field_dot = transform_snap.record_field_path.clone();
@@ -3732,6 +3831,7 @@ impl Ingest {
         let use_exact_arrow = true;
 
         let pipeline_name_cached = config.get_pipeline_name();
+        let ingest_pipeline_key = crate::pipeline_backend::pipeline_key(config).ok();
         let mut schema_hash_cache: HashMap<String, SchemaHash> = HashMap::new();
         for ingest_batch in datas.iter() {
             bytes += ingest_batch.data.len() as u64;
@@ -3754,8 +3854,18 @@ impl Ingest {
                     return;
                 }
             };
-            let is_cdc_batch = ingest_batch.cdc_rows().is_some();
-            let track_position = is_cdc_batch || ingest_batch.offset_pos.is_some();
+            let is_cdc_batch = cdc_log_batch(ingest_batch.cdc_rows());
+            if let Some(key) = ingest_pipeline_key.as_ref() {
+                let mutations: Vec<_> = ingest_batch
+                    .cdc_rows()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|row| row.mutation)
+                    .collect();
+                let _ =
+                    crate::plugins::cdc::observe_pipeline_ingest_mutations(key.clone(), &mutations);
+            }
+            let track_position = track_offset_position(is_cdc_batch, ingest_batch.offset_pos);
 
             let payload_text = std::str::from_utf8(&ingest_batch.data).ok();
             let use_ndjson_stream = payload_text
@@ -3782,14 +3892,6 @@ impl Ingest {
                             ingest_profile::add_decode_ns(
                                 decode_started.elapsed().as_nanos() as u64
                             );
-                            if ingest_batch.cdc_rows().is_some() {
-                                panic!(
-                                    "schema'd {} ingest for {}:{} cannot carry CDC row sidecars",
-                                    format.as_str(),
-                                    ingest_batch.offset_key.namespace,
-                                    ingest_batch.offset_key.partition
-                                );
-                            }
                             if flatten {
                                 match crate::ingest::schema_arrow::coerced_batches_to_json_values(
                                     &batches,
@@ -5508,6 +5610,42 @@ mod offset_gate_tests {
     }
 
     #[test]
+    fn snapshot_sidecars_are_not_log_cdc() {
+        use crate::plugins::cdc::{MutationKind, WalRowMeta};
+        let snapshot_meta = WalRowMeta::new(MutationKind::Snapshot, vec![1], vec![1]);
+        let insert = WalRowMeta::new(MutationKind::Insert, vec![2], vec![2]);
+        assert!(!cdc_log_batch(Some(&[snapshot_meta.clone()])));
+        assert!(cdc_log_batch(Some(&[insert])));
+        assert!(!cdc_log_batch(None));
+        let closed = snap(0, 1);
+        assert!(!should_ingest_at_offset(
+            Some(&closed),
+            cdc_log_batch(Some(&[snapshot_meta.clone()])),
+            track_offset_position(cdc_log_batch(Some(&[snapshot_meta.clone()])), None),
+            1
+        ));
+        let open = snap(10, 0);
+        assert!(should_ingest_at_offset(
+            Some(&open),
+            cdc_log_batch(Some(&[snapshot_meta.clone()])),
+            track_offset_position(cdc_log_batch(Some(&[snapshot_meta])), None),
+            1
+        ));
+    }
+
+    #[test]
+    fn snapshot_sidecars_do_not_track_line_position() {
+        use crate::plugins::cdc::{MutationKind, WalRowMeta};
+        let snapshot_meta = WalRowMeta::new(MutationKind::Snapshot, vec![1], vec![1]);
+        assert!(!track_offset_position(
+            cdc_log_batch(Some(&[snapshot_meta])),
+            None
+        ));
+        assert!(track_offset_position(false, Some(3)));
+        assert!(track_offset_position(true, None));
+    }
+
+    #[test]
     fn position_tracked_when_explicit_offset_pos() {
         let snap = snap(10, 0);
         assert!(!should_ingest_at_offset(Some(&snap), false, true, 5));
@@ -5518,6 +5656,53 @@ mod offset_gate_tests {
     fn immutable_sources_ignore_line_without_track_position() {
         let snap = snap(10, 0);
         assert!(should_ingest_at_offset(Some(&snap), false, false, 1));
+    }
+
+    #[test]
+    fn closed_partition_does_not_skip_a_distinct_chunk_key() {
+        use crate::helpers::snapshot_chunk::SnapshotChunkId;
+        let first = SnapshotChunkId::new(0, 0);
+        let second = SnapshotChunkId::new(0, 1);
+        assert_ne!(first.partition_token(), second.partition_token());
+        let closed = snap(0, 1);
+        assert!(!should_ingest_at_offset(Some(&closed), false, false, 1));
+        assert!(should_ingest_at_offset(None, false, false, 1));
+    }
+
+    #[test]
+    fn schema_arrow_cdc_sidecars_align_or_reject() {
+        use crate::plugins::cdc::{MutationKind, WalRowMeta};
+        let meta = WalRowMeta::new(MutationKind::Snapshot, vec![1], vec![1]);
+        assert!(schema_arrow_cdc_sidecars(None, 2).unwrap().is_none());
+        let rows = vec![meta.clone(), meta];
+        assert_eq!(
+            schema_arrow_cdc_sidecars(Some(&rows), 2)
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(schema_arrow_cdc_sidecars(Some(&rows), 1).is_err());
+    }
+
+    #[test]
+    fn pipeline_input_format_does_not_default_to_json() {
+        let config = Config::new();
+        assert!(pipeline_input_format(&config).is_err());
+    }
+
+    #[test]
+    fn snapshot_chunk_tokens_survive_storage_partition() {
+        use crate::helpers::snapshot_chunk::SnapshotChunkId;
+        let config = Config::new();
+        let a = SnapshotChunkId::new(0, 0).partition_token();
+        let b = SnapshotChunkId::new(0, 1).partition_token();
+        assert_eq!(storage_partition(&config, &a), a);
+        assert_eq!(storage_partition(&config, &b), b);
+        assert_ne!(
+            storage_partition(&config, &a),
+            storage_partition(&config, &b)
+        );
     }
 }
 

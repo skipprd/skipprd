@@ -97,6 +97,58 @@ static PIPELINE_CDC_CONTRACTS: std::sync::LazyLock<
     RwLock<HashMap<PipelineKey, Arc<CdcContracts>>>,
 > = std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
 
+static PIPELINE_INGEST_PHASE: std::sync::LazyLock<RwLock<HashMap<PipelineKey, SourceIngestPhase>>> =
+    std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
+
+pub fn install_pipeline_ingest_phase(
+    key: PipelineKey,
+    phase: SourceIngestPhase,
+) -> Result<(), CdcMapError> {
+    let mut guard = map_lock_result(PIPELINE_INGEST_PHASE.write())?;
+    guard.insert(key, phase);
+    Ok(())
+}
+
+pub fn remove_pipeline_ingest_phase(key: &PipelineKey) -> Result<(), CdcMapError> {
+    let mut guard = map_lock_result(PIPELINE_INGEST_PHASE.write())?;
+    guard.remove(key);
+    Ok(())
+}
+
+/// Missing phase is LiveStream: fail closed toward immediate commit.
+pub fn pipeline_ingest_phase(key: &PipelineKey) -> Result<SourceIngestPhase, CdcMapError> {
+    let guard = map_lock_result(PIPELINE_INGEST_PHASE.read())?;
+    Ok(guard
+        .get(key)
+        .copied()
+        .unwrap_or(SourceIngestPhase::LiveStream))
+}
+
+/// Promote to live on the first live-CDC mutation. Snapshot mutations and
+/// append-only batches never demote a live pipeline.
+pub fn observe_pipeline_ingest_mutations(
+    key: PipelineKey,
+    mutations: &[MutationKind],
+) -> Result<SourceIngestPhase, CdcMapError> {
+    if mutations.iter().copied().any(MutationKind::is_live_cdc) {
+        install_pipeline_ingest_phase(key, SourceIngestPhase::LiveStream)?;
+        return Ok(SourceIngestPhase::LiveStream);
+    }
+    let current = pipeline_ingest_phase(&key)?;
+    if current == SourceIngestPhase::LiveStream {
+        return Ok(current);
+    }
+    if mutations
+        .iter()
+        .all(|mutation| *mutation == MutationKind::Snapshot)
+        && !mutations.is_empty()
+    {
+        install_pipeline_ingest_phase(key, SourceIngestPhase::SnapshotOrFiniteBatch)?;
+        return Ok(SourceIngestPhase::SnapshotOrFiniteBatch);
+    }
+    Ok(current)
+}
+
 pub fn install_pipeline_cdc_contracts(
     key: PipelineKey,
     contracts: CdcContracts,
@@ -309,14 +361,89 @@ pub enum MutationKind {
 }
 
 impl MutationKind {
-    /// Debezium envelope `op` (`c`/`u`/`d`/`r`). Unknown codes are inserts.
-    pub fn from_debezium_op(op: &str) -> Self {
+    /// Debezium envelope `op` (`c`/`u`/`d`/`r`). Unknown codes fail closed.
+    pub fn try_from_debezium_op(op: &str) -> Result<Self, String> {
         match op {
-            "c" => Self::Insert,
-            "u" => Self::Update,
-            "d" => Self::Delete,
-            "r" => Self::Snapshot,
-            _ => Self::Insert,
+            "c" => Ok(Self::Insert),
+            "u" => Ok(Self::Update),
+            "d" => Ok(Self::Delete),
+            "r" => Ok(Self::Snapshot),
+            other => Err(format!(
+                "unknown Debezium op {other:?}; expected c, u, d, or r"
+            )),
+        }
+    }
+
+    pub fn as_debezium_op(self) -> &'static str {
+        match self {
+            Self::Insert => "c",
+            Self::Update => "u",
+            Self::Delete => "d",
+            Self::Snapshot => "r",
+        }
+    }
+
+    fn is_update_or_delete(self) -> bool {
+        matches!(self, Self::Update | Self::Delete)
+    }
+
+    fn is_live_cdc(self) -> bool {
+        matches!(self, Self::Insert | Self::Update | Self::Delete)
+    }
+}
+
+/// Compacted sink write phase. Snapshot may batch Iceberg `fast_append`;
+/// LiveCdc commits immediately. Derived fail-closed — never defaulted on the wire.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SyncPhase {
+    Snapshot,
+    LiveCdc,
+}
+
+/// Source ingest phase used to derive [`SyncPhase`]. Starts as snapshot/finite
+/// batch and promotes to live on the first Insert/Update/Delete WAL mutation.
+/// Never demotes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SourceIngestPhase {
+    SnapshotOrFiniteBatch,
+    LiveStream,
+}
+
+/// Snapshot only when the batch is snapshot/append-only (zero Update/Delete)
+/// and the source is in snapshot or finite-batch phase. LiveCdc otherwise.
+pub fn derive_sync_phase(
+    mutations: &[MutationKind],
+    append_only: bool,
+    source_phase: SourceIngestPhase,
+) -> SyncPhase {
+    if mutations
+        .iter()
+        .copied()
+        .any(MutationKind::is_update_or_delete)
+    {
+        return SyncPhase::LiveCdc;
+    }
+    match source_phase {
+        SourceIngestPhase::LiveStream => {
+            if !append_only
+                && !mutations.is_empty()
+                && mutations
+                    .iter()
+                    .all(|mutation| *mutation == MutationKind::Snapshot)
+            {
+                SyncPhase::Snapshot
+            } else {
+                SyncPhase::LiveCdc
+            }
+        }
+        SourceIngestPhase::SnapshotOrFiniteBatch => {
+            if append_only {
+                SyncPhase::Snapshot
+            } else if mutations.is_empty() {
+                SyncPhase::LiveCdc
+            } else {
+                SyncPhase::Snapshot
+            }
         }
     }
 }
@@ -894,14 +1021,15 @@ pub fn derive_and_validate(
 // ---------------------------------------------------------------------------
 
 /// Context passed to `DataSink::sync` when the partition carries CDC metadata.
-/// Sinks branch on the presence of this context to decide between append-only
-/// INSERT and CDC-aware apply (upsert/delete with order-token guards).
+/// Presence means CDC apply. Absence means append. Apply sinks call
+/// [`SyncContext::require_contract`]; changelog sinks encode mutations
+/// without collapsing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncContext {
     pub part_meta: WalPartMeta,
-    /// Namespace contract describing business keys and the enforced guarantee.
-    /// `None` when the pipeline has not configured a CDC contract; sinks
-    /// receiving CDC metadata without a contract should fall back to append.
+    /// Namespace contract with business keys. Required for CDC apply
+    /// (warehouse, Iceberg, ClickHouse). Changelog sinks may leave this
+    /// unset and encode mutation/token/tie on every change.
     pub contract: Option<NamespaceContract>,
     /// WAL address ties, 1:1 with `part_meta.rows`. Compact stamps these after
     /// `from_wal`. `(seq, ordinal, row)`.
@@ -909,6 +1037,22 @@ pub struct SyncContext {
 }
 
 impl SyncContext {
+    /// CDC apply (warehouse, Iceberg, ClickHouse) requires business keys.
+    /// Changelog sinks do not call this.
+    pub fn require_contract(&self) -> Result<&NamespaceContract, std::io::Error> {
+        match self.contract.as_ref() {
+            Some(contract) if !contract.business_key_columns.is_empty() => Ok(contract),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CDC apply requires a namespace contract with business_key_columns",
+            )),
+        }
+    }
+
+    pub fn mutations(&self) -> impl Iterator<Item = MutationKind> + '_ {
+        self.part_meta.rows.iter().map(|row| row.mutation)
+    }
+
     pub fn row_tie(&self, idx: usize) -> Result<skippr_cdc::Tie, String> {
         let (seq, ordinal, row) = self
             .ties
@@ -932,6 +1076,19 @@ impl SyncContext {
             .copied()
             .map(|(seq, ordinal, row)| skippr_cdc::Tie { seq, ordinal, row })
             .collect())
+    }
+}
+
+pub fn derive_sync_phase_from_ctx(
+    cdc_ctx: Option<&SyncContext>,
+    source_phase: SourceIngestPhase,
+) -> SyncPhase {
+    match cdc_ctx {
+        None => derive_sync_phase(&[], true, source_phase),
+        Some(ctx) => {
+            let mutations: Vec<MutationKind> = ctx.mutations().collect();
+            derive_sync_phase(&mutations, false, source_phase)
+        }
     }
 }
 
@@ -1388,11 +1545,11 @@ pub mod sink_capabilities {
 
     pub const CLICKHOUSE: SinkCapability = SinkCapability {
         name: "Clickhouse",
-        max_sessions_per_child: 1,
+        max_sessions_per_child: 8,
         guarantee_tier: SinkGuaranteeTier::CdcEncodedOnly,
         can_manage_skippr_columns: true,
-        can_maintain_tombstone_tables: true,
-        can_compare_order_tokens: true,
+        can_maintain_tombstone_tables: false,
+        can_compare_order_tokens: false,
         supports_transactions: false,
         retry_semantics: Retry::AtLeastOnce,
         grouping_support: Grouping::CdcEncodedBatches,
@@ -1430,7 +1587,7 @@ pub mod sink_capabilities {
 
     pub const SKIPPRLAKE: SinkCapability = SinkCapability {
         name: skippr_iceberg_catalog::SkipprLakeConfig::PLUGIN_NAME,
-        max_sessions_per_child: 1,
+        max_sessions_per_child: 8,
         guarantee_tier: SinkGuaranteeTier::ExactOnceCdcEligible,
         can_manage_skippr_columns: true,
         can_maintain_tombstone_tables: true,
@@ -1444,7 +1601,7 @@ pub mod sink_capabilities {
 
     pub const ATHENA_ICEBERG: SinkCapability = SinkCapability {
         name: "AthenaIceberg",
-        max_sessions_per_child: 1,
+        max_sessions_per_child: 8,
         guarantee_tier: SinkGuaranteeTier::ExactOnceCdcEligible,
         can_manage_skippr_columns: true,
         can_maintain_tombstone_tables: true,
@@ -1579,6 +1736,20 @@ pub mod sink_capabilities {
         default_format: Some(OutputFormat::Jsonl),
     };
 
+    pub const KAFKA: SinkCapability = SinkCapability {
+        name: "Kafka",
+        max_sessions_per_child: 8,
+        guarantee_tier: SinkGuaranteeTier::CdcEncodedOnly,
+        can_manage_skippr_columns: false,
+        can_maintain_tombstone_tables: false,
+        can_compare_order_tokens: false,
+        supports_transactions: true,
+        retry_semantics: Retry::AtLeastOnce,
+        grouping_support: Grouping::CdcEncodedBatches,
+        supported_formats: &[OutputFormat::Jsonl],
+        default_format: Some(OutputFormat::Jsonl),
+    };
+
     pub const STDOUT: SinkCapability = SinkCapability {
         name: "Stdout",
         max_sessions_per_child: 4,
@@ -1619,6 +1790,7 @@ pub mod sink_capabilities {
             Snk::File => &FILE,
             Snk::Sftp => &SFTP,
             Snk::Amqp => &AMQP,
+            Snk::Kafka => &KAFKA,
             Snk::Stdout => &STDOUT,
         })
     }
@@ -2529,7 +2701,7 @@ mod tests {
         use crate::connect::DataSink::*;
         match kind {
             S3 | Gcs | AzureBlob | File | Sftp => true,
-            Amqp | Athena | AthenaIceberg | Bigquery | Clickhouse | Databricks | Duckdb
+            Amqp | Athena | AthenaIceberg | Bigquery | Clickhouse | Databricks | Duckdb | Kafka
             | Motherduck | Postgres | Redshift | SkipprLake | Snowflake | Stdout | Synapse => false,
         }
     }
@@ -2551,6 +2723,7 @@ mod tests {
             Duckdb,
             File,
             Gcs,
+            Kafka,
             Motherduck,
             Postgres,
             Redshift,
@@ -2586,7 +2759,20 @@ mod tests {
     }
 
     #[test]
-    fn stdout_and_amqp_default_jsonl() {
+    fn clickhouse_uses_eight_sessions_and_no_tombstone_tables() {
+        assert_eq!(sink_capabilities::CLICKHOUSE.max_sessions_per_child, 8);
+        assert!(!sink_capabilities::CLICKHOUSE.can_maintain_tombstone_tables);
+        assert!(!sink_capabilities::CLICKHOUSE.can_compare_order_tokens);
+        assert_eq!(
+            sink_capabilities::CLICKHOUSE.guarantee_tier,
+            SinkGuaranteeTier::CdcEncodedOnly
+        );
+        assert_eq!(sink_capabilities::SKIPPRLAKE.max_sessions_per_child, 8);
+        assert_eq!(sink_capabilities::ATHENA_ICEBERG.max_sessions_per_child, 8);
+    }
+
+    #[test]
+    fn stdout_amqp_and_kafka_default_jsonl() {
         assert_eq!(
             sink_capabilities::STDOUT
                 .resolve_format(None, crate::pipeline_type::PipelineType::Ingest, None)
@@ -2599,5 +2785,237 @@ mod tests {
                 .unwrap(),
             Some(crate::serdes::output_format::OutputFormat::Jsonl)
         );
+        assert_eq!(
+            sink_capabilities::KAFKA
+                .resolve_format(None, crate::pipeline_type::PipelineType::Ingest, None)
+                .unwrap(),
+            Some(crate::serdes::output_format::OutputFormat::Jsonl)
+        );
+        assert!(sink_capabilities::KAFKA.supports_transactions);
+        assert_eq!(sink_capabilities::KAFKA.max_sessions_per_child, 8);
+        assert_eq!(
+            sink_capabilities::KAFKA
+                .resolve_format(
+                    Some("avro"),
+                    crate::pipeline_type::PipelineType::Ingest,
+                    None
+                )
+                .unwrap(),
+            Some(crate::serdes::output_format::OutputFormat::Jsonl)
+        );
+        assert_eq!(
+            sink_capabilities::KAFKA
+                .resolve_format(
+                    Some("debezium_json"),
+                    crate::pipeline_type::PipelineType::Ingest,
+                    None
+                )
+                .unwrap(),
+            Some(crate::serdes::output_format::OutputFormat::Jsonl)
+        );
+    }
+
+    #[test]
+    fn sync_phase_snapshot_when_append_only_and_finite_source() {
+        assert_eq!(
+            derive_sync_phase(&[], true, SourceIngestPhase::SnapshotOrFiniteBatch),
+            SyncPhase::Snapshot
+        );
+    }
+
+    #[test]
+    fn sync_phase_live_when_append_only_and_live_source() {
+        assert_eq!(
+            derive_sync_phase(&[], true, SourceIngestPhase::LiveStream),
+            SyncPhase::LiveCdc
+        );
+    }
+
+    #[test]
+    fn sync_phase_snapshot_when_all_snapshot_mutations() {
+        assert_eq!(
+            derive_sync_phase(
+                &[MutationKind::Snapshot, MutationKind::Snapshot],
+                false,
+                SourceIngestPhase::LiveStream
+            ),
+            SyncPhase::Snapshot
+        );
+        assert_eq!(
+            derive_sync_phase(
+                &[MutationKind::Snapshot],
+                false,
+                SourceIngestPhase::SnapshotOrFiniteBatch
+            ),
+            SyncPhase::Snapshot
+        );
+    }
+
+    #[test]
+    fn sync_phase_live_on_update_or_delete() {
+        assert_eq!(
+            derive_sync_phase(
+                &[MutationKind::Snapshot, MutationKind::Update],
+                false,
+                SourceIngestPhase::SnapshotOrFiniteBatch
+            ),
+            SyncPhase::LiveCdc
+        );
+        assert_eq!(
+            derive_sync_phase(
+                &[MutationKind::Delete],
+                false,
+                SourceIngestPhase::SnapshotOrFiniteBatch
+            ),
+            SyncPhase::LiveCdc
+        );
+    }
+
+    #[test]
+    fn sync_phase_insert_follows_source_phase() {
+        assert_eq!(
+            derive_sync_phase(
+                &[MutationKind::Insert],
+                false,
+                SourceIngestPhase::SnapshotOrFiniteBatch
+            ),
+            SyncPhase::Snapshot
+        );
+        assert_eq!(
+            derive_sync_phase(
+                &[MutationKind::Insert],
+                false,
+                SourceIngestPhase::LiveStream
+            ),
+            SyncPhase::LiveCdc
+        );
+    }
+
+    #[test]
+    fn sync_phase_cdc_without_rows_is_live() {
+        assert_eq!(
+            derive_sync_phase(&[], false, SourceIngestPhase::SnapshotOrFiniteBatch),
+            SyncPhase::LiveCdc
+        );
+    }
+
+    #[test]
+    fn ingest_phase_promotes_to_live_and_never_demotes() {
+        let key = PipelineKey::new("t", "w", "ingest-phase").unwrap();
+        install_pipeline_ingest_phase(key.clone(), SourceIngestPhase::SnapshotOrFiniteBatch)
+            .unwrap();
+        assert_eq!(
+            observe_pipeline_ingest_mutations(key.clone(), &[MutationKind::Snapshot]).unwrap(),
+            SourceIngestPhase::SnapshotOrFiniteBatch
+        );
+        assert_eq!(
+            observe_pipeline_ingest_mutations(key.clone(), &[MutationKind::Insert]).unwrap(),
+            SourceIngestPhase::LiveStream
+        );
+        assert_eq!(
+            observe_pipeline_ingest_mutations(key.clone(), &[MutationKind::Snapshot]).unwrap(),
+            SourceIngestPhase::LiveStream
+        );
+        remove_pipeline_ingest_phase(&key).unwrap();
+    }
+
+    #[test]
+    fn missing_ingest_phase_is_live_stream() {
+        let key = PipelineKey::new("t", "w", "missing-phase").unwrap();
+        let _ = remove_pipeline_ingest_phase(&key);
+        assert_eq!(
+            pipeline_ingest_phase(&key).unwrap(),
+            SourceIngestPhase::LiveStream
+        );
+    }
+
+    fn apply_ctx(contract: Option<NamespaceContract>) -> SyncContext {
+        let rows = vec![WalRowMeta::new(MutationKind::Insert, vec![1], vec![1])];
+        SyncContext {
+            part_meta: WalPartMeta::cdc(rows, 1).unwrap(),
+            contract,
+            ties: vec![(1, 0, 0)],
+        }
+    }
+
+    #[test]
+    fn require_contract_rejects_missing_and_empty_keys() {
+        let err = apply_ctx(None).require_contract().unwrap_err();
+        assert!(err.to_string().contains("business_key_columns"), "{err}");
+        assert!(apply_ctx(Some(keys_contract("ns".into(), vec![])))
+            .require_contract()
+            .is_err());
+        let ok = apply_ctx(Some(keys_contract("ns".into(), vec!["id".into()])));
+        assert_eq!(ok.require_contract().unwrap().business_key_columns, ["id"]);
+    }
+
+    #[test]
+    fn apply_sinks_do_not_fall_back_to_append() {
+        const SINKS: &[&str] = &[
+            include_str!("../../plugins/data_sink/postgres/src/postgres.rs"),
+            include_str!("../../plugins/data_sink/snowflake/src/snowflake.rs"),
+            include_str!("../../plugins/data_sink/bigquery/src/bigquery.rs"),
+            include_str!("../../plugins/data_sink/redshift/src/redshift.rs"),
+            include_str!("../../plugins/data_sink/databricks/src/databricks.rs"),
+            include_str!("../../plugins/data_sink/synapse/src/synapse.rs"),
+            include_str!("../../plugins/data_sink/motherduck/src/motherduck.rs"),
+            include_str!("../../plugins/data_sink/clickhouse/src/clickhouse.rs"),
+            include_str!("../../crates/skippr-iceberg-writer/src/lib.rs"),
+        ];
+        for src in SINKS {
+            let prod = src
+                .split("\n#[cfg(test)]\nmod tests {")
+                .next()
+                .unwrap_or(src);
+            assert!(
+                prod.contains("require_contract"),
+                "CDC apply must call SyncContext::require_contract"
+            );
+            assert!(
+                !prod.contains("falling back to append"),
+                "CDC apply must not append"
+            );
+            assert!(
+                !prod.contains("committing encoded CDC rows"),
+                "Iceberg CDC apply must not encoded-append"
+            );
+            assert!(
+                !prod.contains("exact_once_cdc"),
+                "Iceberg CDC apply must not gate on ExactOnceFinalState"
+            );
+        }
+        let host = include_str!("../runtime_plugins/host.rs");
+        let prod = host.split("#[cfg(test)]").next().expect("host production");
+        assert!(!prod.contains("Err(_) => crate::plugins::cdc::SyncPhase::LiveCdc"));
+        let ingest = include_str!("../buffer/ingest_buffer.rs");
+        let ingest_prod = ingest
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("ingest_buffer production");
+        assert!(
+            !ingest_prod.contains("pipeline_ingest_phase(&key).ok()"),
+            "compaction grouping must not swallow ingest-phase poison"
+        );
+        const WRAPPERS: &[&str] = &[
+            include_str!("../../plugins/data_sink/file/src/main.rs"),
+            include_str!("../../plugins/data_sink/gcs/src/gcs.rs"),
+            include_str!("../../plugins/data_sink/athena/src/athena.rs"),
+            include_str!("../../plugins/data_sink/sftp/src/sftp.rs"),
+            include_str!("../../plugins/data_sink/azure-blob/src/azure_blob.rs"),
+        ];
+        for src in WRAPPERS {
+            let prod = src
+                .split("\n#[cfg(test)]\nmod tests {")
+                .next()
+                .unwrap_or(src);
+            assert!(
+                prod.contains("derive_sync_phase_from_ctx"),
+                "DataSink::sync must derive SyncPhase"
+            );
+            assert!(
+                !prod.contains("cdc_ctx,\n                source_contract: None,\n                sync_phase: skippr_runtime_sdk::plugins::cdc::SyncPhase::LiveCdc"),
+                "DataSink::sync must not hardcode LiveCdc"
+            );
+        }
     }
 }

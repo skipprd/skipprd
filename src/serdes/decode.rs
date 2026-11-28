@@ -174,4 +174,18 @@ mod tests {
         let err = decode_ingest(&Config::new(), InputFormat::Json, &[0xff, 0xfe]).unwrap_err();
         assert!(err.to_string().contains("UTF-8"));
     }
+
+    #[test]
+    fn avro_ocf_roundtrips_through_ingest() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![3i64]))]).unwrap();
+        let bytes = crate::serdes::avro::encode_avro(&batch).unwrap();
+        match decode_ingest(&Config::new(), InputFormat::Avro, &bytes).unwrap() {
+            DecodedIngest::Arrow(batches) => {
+                assert_eq!(batches[0].num_rows(), 1);
+            }
+            DecodedIngest::Rows(_) => panic!("avro must be Arrow"),
+        }
+    }
 }

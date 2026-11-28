@@ -239,13 +239,7 @@ impl DataSinkMotherduckPlugin {
             blocker = MOTHERDUCK_NATIVE_STAGE_BLOCKER,
             "using bounded SQL staging with guarded overflow"
         );
-        let contract = match ctx.contract.as_ref() {
-            Some(c) if !c.business_key_columns.is_empty() => c,
-            _ => {
-                info!(target: "motherduck", "CDC context without contract or business keys; falling back to append");
-                return self.sync_append(stream, &filename).await;
-            }
-        };
+        let contract = ctx.require_contract()?;
 
         let namespace = BufferChunker::decode_file_namespace(&filename);
         let table_name = self.table_name(&namespace);

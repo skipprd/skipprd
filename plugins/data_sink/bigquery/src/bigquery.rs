@@ -518,13 +518,7 @@ impl DataSinkBigqueryPlugin {
             blocker = BIGQUERY_CDC_LOAD_JOB_BLOCKER,
             "using bounded query staging with guarded overflow"
         );
-        let contract = match ctx.contract.as_ref() {
-            Some(c) if !c.business_key_columns.is_empty() => c,
-            _ => {
-                info!(target: "bigquery", "CDC context without contract or business keys; falling back to append");
-                return self.inner_sync(stream, filename).await;
-            }
-        };
+        let contract = ctx.require_contract()?;
 
         let namespace = BufferChunker::decode_file_namespace(&filename);
         let table_name = dest_table_name(&namespace);

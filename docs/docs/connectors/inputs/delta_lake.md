@@ -52,10 +52,10 @@ data_sources:
 | `storage_options` | map | Not set | Extra store settings (keys the Delta reader accepts) |
 | `version` | integer | Not set | Read this snapshot version |
 | `filter` | string | Not set | Push-down filter when the reader supports it |
-| `batch_size_rows` | integer | Not set | Rows per batch |
-| `format` | string | Not set | Format override |
-| `batch_size_bytes` | integer | Not set | Max bytes per batch |
-| `batch_size_seconds` | integer | Not set | Max seconds per batch |
+| `batch_size_rows` | integer | `10000` | Rows per snapshot chunk. YAML may lower this; it cannot raise the ceiling. |
+| `format` | string | `arrow_ipc` | Leave unset, or set `arrow_ipc`. Any other value is rejected. Rows are sent as Arrow IPC. |
+| `batch_size_bytes` | integer | none | Not used by this source. |
+| `batch_size_seconds` | integer | none | Not used by this source. |
 
 ## What gets synced
 
