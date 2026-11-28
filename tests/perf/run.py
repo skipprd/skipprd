@@ -269,7 +269,8 @@ def run_logged(
     text = combined.decode("utf-8", errors="replace")
     sys.stdout.write(text)
     if proc.returncode != 0:
-        raise PerfError(f"command failed ({proc.returncode}): {' '.join(cmd)}")
+        tail = "\n".join(text.strip().splitlines()[-12:])[:2000]
+        raise PerfError(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{tail}")
     return text
 
 
@@ -344,6 +345,8 @@ def write_skippr_yml(
             compute_items.append(COMPUTE_YAML[compute_key])
         if compute_items:
             extra_transform += "      compute:\n" + "".join(compute_items)
+        if sink == "kafka":
+            extra_transform += "      batch_time_fields: occurred_at\n"
         transform_yaml = f"    transform:\n{flatten_yaml}{extra_transform}"
         pipeline_type = ""
     if source_kind == "File":

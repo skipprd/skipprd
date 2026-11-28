@@ -21,6 +21,7 @@ from catalog import (  # noqa: E402
     validate_scenario_asserts,
 )
 from matrix import (  # noqa: E402
+    CDC_ALTER_TABLES,
     CDC_ALTERS,
     CDC_CASES,
     CDC_SOURCES,
@@ -619,6 +620,26 @@ class PerfDbRunnerContractTests(unittest.TestCase):
         ddb = writer.split('elif source == "ddb":')[1].split("else:")[0]
         self.assertIn('extra_transform = ""', ddb)
         self.assertNotIn("transform:", ddb.split("if partition_day:")[0])
+
+    def test_cdc_yaml_tables_are_a_block_list(self) -> None:
+        text = (HARNESS_DIR / "query.py").read_text(encoding="utf-8")
+        writer = text.split("def write_cdc_skippr_yml")[1].split("def _cdc_postgres_failed")[0]
+        self.assertIn("tables:\n      - orders", writer)
+        self.assertNotIn('tables: ["orders"]', writer)
+
+    def test_cdc_mysql_migrate_uses_folded_snapshot_namespace(self) -> None:
+        self.assertEqual(
+            CDC_ALTER_TABLES["mysql"],
+            "mysql_skipprlake_cdc.mysql_skippr_cdc_skippr_cdc_orders",
+        )
+        self.assertEqual(CDC_TABLES["mysql"], "mysql_skipprlake_cdc.orders")
+        run_cdc = (HARNESS_DIR / "query.py").read_text(encoding="utf-8")
+        run_cdc = run_cdc.split("def run_query_after_cdc")[1]
+        self.assertIn("CDC_ALTER_TABLES[source]", run_cdc)
+        self.assertNotIn(
+            'write_migration_sql(config, str(scenario["alter"]), table)',
+            run_cdc,
+        )
 
     def test_query_count_one_is_not_boolean_true(self) -> None:
         run = perf_db_run()

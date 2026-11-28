@@ -767,7 +767,7 @@ scenarios:
     group: always
     kind: ingest
     sink: kafka
-    fixture: exact_arrow
+    fixture: exact_arrow_ts
     requires: docker
     profile: none
     required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]

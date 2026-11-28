@@ -31,6 +31,13 @@ CDC_TABLES = {
     "mysql": "mysql_skipprlake_cdc.orders",
     "ddb": "dynamodb_skipprlake_cdc.dynamodb_skipprlake_cdc",
 }
+# ALTER TABLE pipeline.namespace looks up metadata by the ident after the dot.
+# MySQL snapshot namespaces are mysql.{db}.{schema}.{table} with dots folded to _.
+CDC_ALTER_TABLES = {
+    "pg": "postgres_skipprlake_cdc.postgres_orders",
+    "mysql": "mysql_skipprlake_cdc.mysql_skippr_cdc_skippr_cdc_orders",
+    "ddb": "dynamodb_skipprlake_cdc.dynamodb_skipprlake_cdc",
+}
 CDC_CASE_SQL = {
     "count": "INSERT INTO orders (id, name, amount) VALUES (3, 'gamma', 30);",
     "update": "UPDATE orders SET name = 'alpha-prime' WHERE id = 1;",

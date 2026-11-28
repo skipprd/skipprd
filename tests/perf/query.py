@@ -22,7 +22,7 @@ sys.path.insert(0, str(HARNESS_DIR))
 
 from catalog import load_catalog, required_perf_for  # noqa: E402
 from fixtures import write_ndjson  # noqa: E402
-from matrix import CDC_CASE_SQL, CDC_PIPELINES, CDC_TABLES  # noqa: E402
+from matrix import CDC_ALTER_TABLES, CDC_CASE_SQL, CDC_PIPELINES, CDC_TABLES  # noqa: E402
 from parse import parse_perf_events  # noqa: E402
 from skipprd_cli import log_args  # noqa: E402
 
@@ -781,7 +781,8 @@ def write_cdc_skippr_yml(
       user: postgres
       password: postgres
       database: skippr_cdc
-      tables: ["orders"]
+      tables:
+      - orders
       cdc_mode: snapshot_then_cdc
       cdc_idle_timeout_seconds: 5"""
         source_ref = "data_sources.postgres_cdc"
@@ -792,7 +793,8 @@ def write_cdc_skippr_yml(
         data_source = f"""  mysql_cdc:
     Mysql:
       connection_string: mysql://root:mysql@127.0.0.1:{MYSQL_CDC_PORT}/skippr_cdc
-      tables: ["orders"]
+      tables:
+      - orders
       cdc_mode: snapshot_then_cdc
       server_id: 4244
       cdc_idle_timeout_seconds: 5"""
@@ -1349,7 +1351,9 @@ def run_query_after_cdc(
                     f"{scenario_id}: continue_ingest on CDC requires alter"
                 )
         if scenario.get("alter"):
-            perf_run.write_migration_sql(config, str(scenario["alter"]), table)
+            perf_run.write_migration_sql(
+                config, str(scenario["alter"]), CDC_ALTER_TABLES[source]
+            )
             logs += perf_run.run_skipprd(
                 skipprd,
                 ["--config", str(config), "migrate", "--pipeline", pipeline],

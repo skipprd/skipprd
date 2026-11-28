@@ -68,17 +68,40 @@ impl DataSourcePostgresPlugin {
     }
 
     fn connection_string(&self) -> String {
-        if let Some(ref cs) = self.config.connection_string {
-            return cs.clone();
+        if let Some(cs) = self
+            .config
+            .connection_string
+            .as_deref()
+            .map(str::trim)
+            .filter(|cs| !cs.is_empty())
+        {
+            return cs.to_string();
         }
-        format!(
-            "host={} port={} user={} password={} dbname={}",
-            self.config.host.as_deref().unwrap_or("localhost"),
-            self.config.port.unwrap_or(5432),
-            self.config.user.as_deref().unwrap_or("postgres"),
-            self.config.password.as_deref().unwrap_or(""),
-            self.config.database.as_deref().unwrap_or(""),
-        )
+        let mut parts = vec![
+            format!(
+                "host={}",
+                self.config.host.as_deref().unwrap_or("localhost")
+            ),
+            format!("port={}", self.config.port.unwrap_or(5432)),
+            format!("user={}", self.config.user.as_deref().unwrap_or("postgres")),
+        ];
+        if let Some(password) = self
+            .config
+            .password
+            .as_deref()
+            .filter(|password| !password.is_empty())
+        {
+            parts.push(format!("password={password}"));
+        }
+        if let Some(database) = self
+            .config
+            .database
+            .as_deref()
+            .filter(|database| !database.is_empty())
+        {
+            parts.push(format!("dbname={database}"));
+        }
+        parts.join(" ")
     }
 
     fn lsn_bytes(lsn: pgwire_replication::Lsn) -> Vec<u8> {
@@ -865,6 +888,21 @@ mod tests {
         let plugin = plugin(SourceCdcMode::SnapshotThenCdc);
         assert_eq!(plugin.cdc_mode(), SourceCdcMode::SnapshotThenCdc);
         assert!(plugin.capability().is_some());
+    }
+
+    #[test]
+    fn blank_connection_string_falls_through_to_host_port() {
+        let mut plugin = plugin(SourceCdcMode::SnapshotThenCdc);
+        plugin.config.connection_string = Some(String::new());
+        plugin.config.password = Some(String::new());
+        plugin.config.database = Some("skippr_cdc".into());
+        let cs = plugin.connection_string();
+        assert!(cs.contains("host=localhost"), "{cs}");
+        assert!(cs.contains("port=5432"), "{cs}");
+        assert!(cs.contains("user=postgres"), "{cs}");
+        assert!(cs.contains("dbname=skippr_cdc"), "{cs}");
+        assert!(!cs.contains("password="), "{cs}");
+        assert_ne!(cs, "");
     }
 
     #[test]

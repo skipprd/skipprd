@@ -192,6 +192,7 @@ class PerfCatalogTests(unittest.TestCase):
         kafka_sink = catalog["scenarios"]["ingest-file-kafka"]
         self.assertEqual(kafka_sink["kind"], "ingest")
         self.assertEqual(kafka_sink["sink"], "kafka")
+        self.assertEqual(kafka_sink["fixture"], "exact_arrow_ts")
         self.assertEqual(kafka_sink.get("requires"), "docker")
         pg_lake = catalog["scenarios"]["ingest-pg-snapshot-skipprlake"]
         self.assertEqual(pg_lake["kind"], "ingest_pg_snapshot")
@@ -542,6 +543,7 @@ class FileParquetYamlTests(unittest.TestCase):
             self.assertIn("brokers: 127.0.0.1:19092", kafka_sink_text)
             self.assertIn("topic: events", kafka_sink_text)
             self.assertIn("format: json", kafka_sink_text)
+            self.assertIn("batch_time_fields: occurred_at", kafka_sink_text)
             pg_yml = Path(tmp) / "pg.yml"
             write_skippr_yml(
                 pg_yml,
@@ -1253,6 +1255,19 @@ class PerfWorkflowContractTests(unittest.TestCase):
         self.assertIn("num_partitions=1", chunk)
         self.assertIn("replication_factor=1", chunk)
         self.assertIn("partitions_for_topic", chunk)
+
+    def test_run_logged_includes_stderr_in_perf_error(self) -> None:
+        import os
+
+        from run import PerfError, run_logged
+
+        with self.assertRaises(PerfError) as ctx:
+            run_logged(
+                ["/bin/sh", "-c", "echo kafka-sink-wal-event-time >&2; exit 1"],
+                env=os.environ.copy(),
+                timeout=5,
+            )
+        self.assertIn("kafka-sink-wal-event-time", str(ctx.exception))
 
 
 if __name__ == "__main__":
