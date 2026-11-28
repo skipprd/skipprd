@@ -172,6 +172,25 @@ fn build_ingest_thread_pool(requested: usize) -> (ThreadPool, usize) {
     }
 }
 
+/// Persist a backward-compatible evolution, then install dest Arrow.
+///
+/// Compact reads that Arrow version and sends `InstallSchemaDelta`. The data
+/// sink adds the new fields, then writes the file. A failed store commit
+/// leaves `METADATA` and dest Arrow on the previous schema.
+pub(crate) async fn publish_evolved_namespace(
+    config: &Config,
+    namespace: &str,
+    metadata: &PipelineMetadata,
+) -> Result<(), String> {
+    Ingest::published_arrow_schema(config, metadata, namespace).map_err(|err| err.to_string())?;
+    let _permit = METADATA_WRITE_SEM.acquire().await;
+    config.set_metadata(metadata, false).await?;
+    METADATA.store(Arc::new(metadata.clone()));
+    Ingest::prepare_arrow_schema_with_metadata(config, namespace, metadata)
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
 fn ensure_slow_ingest_worker(config: &Config) {
     if SLOW_INGEST_TX.get().is_some() {
         return;
@@ -251,43 +270,18 @@ fn ensure_slow_ingest_worker(config: &Config) {
             let result = match ingest_result {
                 Ok(v) => {
                     if updated.is_evolved() {
-                        // Monotonic, backward-compatible evolution. This worker is
-                        // the only place incoming records mutate namespace metadata.
-                        // Persist the schema family before any dest reader (Arrow
-                        // cache, compact, data sink) observes it. Compact publishes
-                        // the new version with InstallSchemaDelta; the sink adds
-                        // the new fields, then writes the file.
                         match md_local.normalize_namespace(&task.namespace) {
                             Ok(_) => {
-                                if let Err(err) = Ingest::published_arrow_schema(
+                                match publish_evolved_namespace(
                                     &worker_config,
-                                    &md_local,
                                     &task.namespace,
-                                ) {
-                                    Err(slow_ingest_evolution_error(
-                                        &task.namespace,
-                                        &err.to_string(),
-                                    ))
-                                } else {
-                                    let _permit = METADATA_WRITE_SEM.acquire().await;
-                                    match worker_config.set_metadata(&md_local, false).await {
-                                        Ok(()) => {
-                                            METADATA.store(Arc::new(md_local.clone()));
-                                            match Ingest::prepare_arrow_schema_with_metadata(
-                                                &worker_config,
-                                                &task.namespace,
-                                                &md_local,
-                                            ) {
-                                                Ok(_) => Ok(v),
-                                                Err(err) => Err(slow_ingest_evolution_error(
-                                                    &task.namespace,
-                                                    &err.to_string(),
-                                                )),
-                                            }
-                                        }
-                                        Err(err) => {
-                                            Err(slow_ingest_evolution_error(&task.namespace, &err))
-                                        }
+                                    &md_local,
+                                )
+                                .await
+                                {
+                                    Ok(()) => Ok(v),
+                                    Err(err) => {
+                                        Err(slow_ingest_evolution_error(&task.namespace, &err))
                                     }
                                 }
                             }
@@ -5081,7 +5075,55 @@ mod cdc_sidecar_tests {
 mod warm_output_schemas_tests {
     use super::*;
     use crate::discover::{Metadata, PipelineMetadata, SkipprDataType};
+    use crate::helpers::configuration::{Pipeline, Skippr};
+    use crate::helpers::wal_storage::ElStorageMode;
+    use serial_test::serial;
+    use std::path::Path;
     use std::sync::Arc;
+
+    struct RestoreMetadata(Arc<PipelineMetadata>);
+
+    impl Drop for RestoreMetadata {
+        fn drop(&mut self) {
+            METADATA.store(Arc::clone(&self.0));
+        }
+    }
+
+    fn evolution_config(dir: &Path) -> Config {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut config = Config::new();
+        config.skippr = Some(Skippr {
+            workspace: Some("evolve".into()),
+            skipprd_el_storage_mode: Some(ElStorageMode::Local),
+            ..Skippr::default()
+        });
+        config.pipelines.insert(
+            "orders".into(),
+            Pipeline {
+                data_dir: Some(dir.display().to_string()),
+                ..Pipeline::default()
+            },
+        );
+        config.bind_pipeline("orders")
+    }
+
+    fn evolved_rides(config: &Config, namespace: &str) -> PipelineMetadata {
+        let mut pipeline = PipelineMetadata::new(config);
+        let mut root = Metadata::new_with_type(SkipprDataType::Record, namespace);
+        root.set_field(
+            "price",
+            Metadata::new_with_type(SkipprDataType::Double, "price"),
+        );
+        root.set_field(
+            "price_string",
+            Metadata::new_with_type(SkipprDataType::String, "price_string"),
+        );
+        pipeline.metadata.insert(namespace.to_string(), root);
+        pipeline
+            .normalize_namespace(namespace)
+            .expect("field identity");
+        pipeline
+    }
 
     fn hub_namespace_metadata(ns: &str) -> Metadata {
         let mut meta = Metadata::new_with_type(SkipprDataType::Record, ns);
@@ -5268,11 +5310,13 @@ mod warm_output_schemas_tests {
     #[test]
     fn evolved_schema_persists_before_dest_arrow_install() {
         let src = include_str!("ingest_work.rs");
-        let worker = src
-            .split("if updated.is_evolved()")
+        let body = src
+            .split("pub(crate) async fn publish_evolved_namespace")
             .nth(1)
-            .expect("evolved branch");
-        let body = &worker[..worker.find("Err(err) => Err(err)").unwrap_or(worker.len())];
+            .expect("publish_evolved_namespace");
+        let body = &body[..body
+            .find("fn ensure_slow_ingest_worker")
+            .unwrap_or(body.len())];
         let persist = body.find("set_metadata").expect("persist");
         let memory = body.find("METADATA.store").expect("memory install");
         let arrow = body
@@ -5282,6 +5326,83 @@ mod warm_output_schemas_tests {
         assert!(validate < persist, "dest must be publishable before commit");
         assert!(persist < memory, "Fjall commit precedes memory dest");
         assert!(memory < arrow, "Arrow install follows the committed schema");
+        let worker = src
+            .split("if updated.is_evolved()")
+            .nth(1)
+            .expect("evolved branch");
+        let worker = &worker[..worker.find("} else {").unwrap_or(worker.len())];
+        assert!(
+            worker.contains("publish_evolved_namespace"),
+            "the evolved branch must publish through the committed schema"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn evolved_publish_commits_the_sibling_then_installs_matching_arrow() {
+        let _restore = RestoreMetadata(Arc::clone(&METADATA.load()));
+        let dir = tempfile::tempdir().expect("temp data dir");
+        let config = evolution_config(dir.path());
+        let pipeline = evolved_rides(&config, "rides");
+        publish_evolved_namespace(&config, "rides", &pipeline)
+            .await
+            .expect("evolved schema publishes");
+
+        let (store, _) = crate::helpers::offsets::store_for_config(&config).expect("store");
+        let loaded = crate::helpers::schema_store::load_pipeline_schema(
+            store.as_ref(),
+            &config.get_pipeline_name(),
+        )
+        .expect("load")
+        .expect("schema family");
+        assert!(
+            loaded
+                .metadata
+                .get("rides")
+                .expect("rides")
+                .fields
+                .contains_key("price_string"),
+            "type-split sibling must be in the Skippr Store before dest Arrow is used"
+        );
+        let installed = ARROW_SCHEMA.get("rides").expect("dest arrow").load();
+        assert!(
+            installed.field_with_name("price_string").is_ok(),
+            "dest arrow fields: {:?}",
+            installed.fields()
+        );
+        let from_store =
+            Ingest::published_arrow_schema(&config, &loaded, "rides").expect("store dest arrow");
+        assert_eq!(
+            crate::converters::skippr_arrow::stable_schema_fingerprint(&installed),
+            crate::converters::skippr_arrow::stable_schema_fingerprint(&from_store),
+            "installed dest Arrow must be the schema that was committed"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn failed_schema_commit_does_not_install_dest_arrow() {
+        let _restore = RestoreMetadata(Arc::clone(&METADATA.load()));
+        let dir = tempfile::tempdir().expect("temp data dir");
+        let config = evolution_config(dir.path());
+        let data_dir = config.try_data_dir().expect("data dir");
+        std::fs::write(format!("{data_dir}/skippr-store"), b"not a fjall store")
+            .expect("block the store path");
+        let pipeline = evolved_rides(&config, "rides_blocked");
+        let before = namespace_schema_version("rides_blocked");
+        let err = publish_evolved_namespace(&config, "rides_blocked", &pipeline)
+            .await
+            .expect_err("store commit must fail");
+        assert!(!err.is_empty(), "{err}");
+        assert_eq!(namespace_schema_version("rides_blocked"), before);
+        assert!(
+            ARROW_SCHEMA.get("rides_blocked").is_none(),
+            "a failed commit must not publish dest Arrow"
+        );
+        assert!(
+            METADATA.load().metadata.get("rides_blocked").is_none(),
+            "a failed commit must not publish in-memory metadata"
+        );
     }
 
     #[tokio::test]

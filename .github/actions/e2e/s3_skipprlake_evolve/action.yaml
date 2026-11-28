@@ -110,6 +110,52 @@ runs:
         echo "evolved=${evolved}"
         echo "${count}" | tail -n 1 | grep -qx '2000'
         echo "${evolved}" | tail -n 1 | grep -qx '1000'
+        DATA_DIR="${work}/data" DATA_DIR_MIN_FREE_BYTES=0 DATA_DIR_HIGH_WATERMARK_PCT=0 \
+          "${{ inputs.skipprd_path }}" --config "${work}/skippr.yml" \
+          metadata show --pipeline bike_hire_evolve --output json \
+          > "${work}/schema.json"
+        duckdb -csv -c "SET unsafe_enable_version_guessing=true; INSTALL iceberg; LOAD iceberg; DESCRIBE SELECT * FROM iceberg_scan('${scan}');" \
+          > "${work}/lake.csv"
+        SCHEMA_JSON="${work}/schema.json" LAKE_CSV="${work}/lake.csv" python3 - <<'PY'
+        import csv, json, os
+        show = json.loads(open(os.environ["SCHEMA_JSON"], encoding="utf-8").read())
+        fields = {}
+        for namespace in show.get("namespaces") or []:
+            for field in namespace.get("fields") or []:
+                fields[field["name"]] = field["field_type"]
+        if "firmware_revision" not in fields:
+            raise SystemExit(
+                f"published store field firmware_revision missing from metadata show: {sorted(fields)}"
+            )
+        lake = {}
+        with open(os.environ["LAKE_CSV"], encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                name = row.get("column_name") or row.get("name")
+                typ = row.get("column_type") or row.get("type") or ""
+                if name:
+                    lake[name] = typ
+        if "firmware_revision" not in lake:
+            raise SystemExit(
+                f"published store field firmware_revision missing from lake schema: {sorted(lake)}"
+            )
+        compatible = {
+            "string": ("VARCHAR", "STRING"),
+            "long": ("BIGINT",),
+            "integer": ("INTEGER", "INT"),
+            "double": ("DOUBLE", "FLOAT"),
+            "boolean": ("BOOLEAN",),
+            "timestamp": ("TIMESTAMP",),
+            "date": ("DATE", "TIMESTAMP"),
+        }
+        skippr_type = fields["firmware_revision"]
+        lake_type = lake["firmware_revision"].upper()
+        allowed = compatible.get(skippr_type)
+        if not allowed or not any(lake_type.startswith(item) for item in allowed):
+            raise SystemExit(
+                f"published store field firmware_revision type {skippr_type} does not match lake {lake_type}"
+            )
+        print(f"published store field firmware_revision {skippr_type} matches lake {lake_type}")
+        PY
         e2e_assert_downloaded \
           'skippr-plugin-data-source-s3*' \
           'skippr-plugin-data-sink-skipprlake*'

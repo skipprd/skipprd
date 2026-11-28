@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- Ingest schema evolution persists the Skippr Store schema family before dest Arrow is installed, so compact and the data sink publish that same backward-compatible schema. `updated_schema` is `SchemaUpdate::{Unchanged, Evolved}`.
+- Ingest schema evolution persists the Skippr Store schema family before dest Arrow is installed, so compact and the data sink publish that same backward-compatible schema. `updated_schema` is `SchemaUpdate::{Unchanged, Evolved}`. A failed commit does not install dest Arrow. The S3 schema-evolution e2e checks the committed `firmware_revision` type against the SkipprLake column.
 
 ## [16.0.13] - 2026-11-24
 
