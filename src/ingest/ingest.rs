@@ -1,4 +1,5 @@
 use crate::discover::date_formats::DateFormats;
+pub(crate) use crate::discover::SchemaUpdate;
 use crate::discover::{AnalyseSchema, Metadata, SkipprDataType};
 use crate::helpers::configuration::Config;
 use crate::helpers::Helpers;
@@ -56,7 +57,7 @@ pub fn ingest(
     unwrapped_message: &Value,
     metadata: &mut HashMap<String, Metadata>,
     namespace: &str,
-    updated_schema: &mut String,
+    updated_schema: &mut SchemaUpdate,
     flatten: bool,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     // let mut helpers = Helpers { clean_field_cache: Default::default() };
@@ -210,7 +211,7 @@ pub fn set_value(
     parent_field: Option<&str>,
     parent_data_type: Option<&str>,
     metadata: &mut HashMap<String, Metadata>,
-    updated_schema: &mut String,
+    updated_schema: &mut SchemaUpdate,
     allow_evolve: bool,
     flatten: bool,
 ) -> Result<ResolvedFieldValue, Box<dyn std::error::Error>> {
@@ -671,7 +672,7 @@ pub fn set_value(
                         let n = arr_new_value.len() as i32;
                         if n > meta.repetition_count {
                             meta.repetition_count = n;
-                            *updated_schema = "yes".to_string();
+                            updated_schema.mark_evolved();
                         }
                     }
 
@@ -940,7 +941,7 @@ fn evolve_own_shape(
     parent_field: Option<&str>,
     parent_data_type: Option<&str>,
     metadata: &mut HashMap<String, Metadata>,
-    updated_schema: &mut String,
+    updated_schema: &mut SchemaUpdate,
     allow_evolve: bool,
     flatten: bool,
 ) -> Result<ResolvedFieldValue, Box<dyn std::error::Error>> {
@@ -978,7 +979,7 @@ fn evolve_or_err(
     parent_field: Option<&str>,
     parent_data_type: Option<&str>,
     metadata: &mut HashMap<String, Metadata>,
-    updated_schema: &mut String,
+    updated_schema: &mut SchemaUpdate,
     allow_evolve: bool,
     flatten: bool,
     err: Box<dyn std::error::Error>,
@@ -1006,7 +1007,7 @@ fn match_scalar_value(
     parent_field: Option<&str>,
     parent_data_type: Option<&str>,
     metadata: &mut HashMap<String, Metadata>,
-    updated_schema: &mut String,
+    updated_schema: &mut SchemaUpdate,
     allow_evolve: bool,
     flatten: bool,
 ) -> Result<ResolvedFieldValue, Box<dyn std::error::Error>> {
@@ -1046,7 +1047,7 @@ pub fn discover_ingest(
     parent_field: Option<&str>,
     parent_data_type: Option<&str>,
     metadata: &mut HashMap<String, Metadata>,
-    updated_schema: &mut String,
+    updated_schema: &mut SchemaUpdate,
 ) -> String {
     static TOTAL_NEW_FIELDS: Lazy<AtomicUsize> = Lazy::new(|| AtomicUsize::new(0));
 
@@ -1158,7 +1159,7 @@ pub fn discover_ingest(
 
     // exit(0);
 
-    *updated_schema = "yes".to_string();
+    updated_schema.mark_evolved();
 
     metadata.get(field).unwrap().determined_type.to_string()
 }
@@ -1169,7 +1170,7 @@ pub fn set_date(
     parent_field: Option<&str>,
     _parent_data_type: Option<&str>,
     metadata: &mut HashMap<String, Metadata>,
-    _updated_schema: &mut String,
+    _updated_schema: &mut SchemaUpdate,
     _flatten: bool,
 ) -> Result<ResolvedFieldValue, Box<dyn std::error::Error>> {
     // Use cached field name lookups to reduce repetitive transformations
@@ -1327,7 +1328,7 @@ mod tests_nested_ingest_evolution {
         let mut children = HashMap::new();
         children.insert("name".to_string(), scalar("name", SkipprDataType::String));
         let mut metadata = root_with_record("profile", children);
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let resolved = set_value(
             &Config::new(),
@@ -1343,7 +1344,7 @@ mod tests_nested_ingest_evolution {
         )
         .expect("record should normalize and discover nested child");
 
-        assert_eq!(updated_schema, "yes");
+        assert_eq!(updated_schema, SchemaUpdate::Evolved);
         let profile = metadata.get("profile").unwrap();
         assert_eq!(
             profile.fields.get("active").unwrap().determined_type,
@@ -1360,7 +1361,7 @@ mod tests_nested_ingest_evolution {
             scalar("existing", SkipprDataType::String),
         );
         let mut metadata = root_with_map("attrs", children);
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let resolved = set_value(
             &Config::new(),
@@ -1376,7 +1377,7 @@ mod tests_nested_ingest_evolution {
         )
         .expect("map should normalize and discover nested child");
 
-        assert_eq!(updated_schema, "yes");
+        assert_eq!(updated_schema, SchemaUpdate::Evolved);
         assert!(
             metadata.get("flag").is_none(),
             "map children must not be discovered at the root"
@@ -1394,7 +1395,7 @@ mod tests_nested_ingest_evolution {
         let mut children = HashMap::new();
         children.insert("age".to_string(), scalar("age", SkipprDataType::Integer));
         let mut metadata = root_with_record("profile", children);
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let resolved = set_value(
             &Config::new(),
@@ -1410,7 +1411,7 @@ mod tests_nested_ingest_evolution {
         )
         .expect("nested child should evolve inside parent metadata");
 
-        assert_eq!(updated_schema, "yes");
+        assert_eq!(updated_schema, SchemaUpdate::Evolved);
         assert!(
             metadata.get("age_string").is_none(),
             "nested evolution must not create root-level siblings"
@@ -1423,7 +1424,7 @@ mod tests_nested_ingest_evolution {
     #[test]
     fn record_field_wrong_shape_evolves_own_string_sibling() {
         let mut metadata = root_with_record("detail", HashMap::new());
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         let resolved = set_value(
             &Config::new(),
             "record",
@@ -1455,7 +1456,7 @@ mod tests_nested_ingest_evolution {
             scalar("docket_aggregate_size_code", SkipprDataType::Decimal),
         );
         let mut metadata = root_with_record("detail", children);
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let resolved = set_value(
             &Config::new(),
@@ -1496,7 +1497,7 @@ mod tests_nested_ingest_evolution {
             scalar("docket_aggregate_size_code", SkipprDataType::Decimal),
         );
         let mut metadata = root_with_map("attrs", children);
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let resolved = set_value(
             &Config::new(),
@@ -1532,7 +1533,7 @@ mod tests_nested_ingest_evolution {
         let mut children = HashMap::new();
         children.insert("nested".to_string(), nested);
         let mut metadata = root_with_record("detail", children);
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let resolved = set_value(
             &Config::new(),
@@ -1587,7 +1588,7 @@ mod tests_nested_ingest_evolution {
         let mut children = HashMap::new();
         children.insert("codes".to_string(), arr);
         let mut metadata = root_with_record("detail", children);
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let err = set_value(
             &Config::new(),
@@ -1636,7 +1637,7 @@ mod tests_nested_ingest_evolution {
             let mut children = HashMap::new();
             children.insert("leaf".to_string(), scalar("leaf", dt.clone()));
             let mut metadata = root_with_record("detail", children);
-            let mut updated_schema = "no".to_string();
+            let mut updated_schema = SchemaUpdate::Unchanged;
             let resolved = set_value(
                 &Config::new(),
                 "record",
@@ -1678,7 +1679,7 @@ mod tests_nested_ingest_evolution {
         arr.fields.insert("0".to_string(), elem);
         let mut metadata = HashMap::new();
         metadata.insert("aggregate".to_string(), arr);
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         let err = set_value(
             &Config::new(),
             "array",
@@ -1711,7 +1712,7 @@ mod tests_nested_ingest_evolution {
         arr.enabled = true;
         let mut metadata = HashMap::new();
         metadata.insert("codes".to_string(), arr);
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         let err = ingest(
             &Config::new(),
             &json!({"codes": [1234, "BWL"]}),
@@ -1739,7 +1740,7 @@ mod tests_nested_ingest_evolution {
         arr.enabled = true;
         let mut metadata = HashMap::new();
         metadata.insert("codes".to_string(), arr);
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         let err = ingest(
             &Config::new(),
             &json!({"codes": [16, 1.5]}),
@@ -1775,7 +1776,7 @@ mod tests_nested_ingest_evolution {
     #[test]
     fn flattened_array_index_mixed_leaf_denied() {
         let mut metadata = speed_pattern_stages_metadata();
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         let err = ingest(
             &Config::new(),
             &json!({"detail":{"speed_pattern_stages":[{"rpm_min":8},{"rpm_min":1.5}]}}),
@@ -1821,7 +1822,7 @@ mod tests_nested_ingest_evolution {
     #[test]
     fn array_of_records_mixed_leaf_denied_flatten_false() {
         let mut metadata = speed_pattern_stages_metadata();
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         let err = ingest(
             &Config::new(),
             &json!({"detail":{"speed_pattern_stages":[{"rpm_min":8},{"rpm_min":1.5}]}}),
@@ -1849,7 +1850,7 @@ mod tests_nested_ingest_evolution {
     #[test]
     fn flattened_array_whole_float_later_slot_kept() {
         let mut metadata = speed_pattern_stages_metadata();
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         ingest(
             &Config::new(),
             &json!({"detail":{"speed_pattern_stages":[{"rpm_min":8},{"rpm_min":16.0}]}}),
@@ -1864,7 +1865,7 @@ mod tests_nested_ingest_evolution {
     #[test]
     fn flattened_array_new_key_on_later_element_discovers_on_template() {
         let mut metadata = speed_pattern_stages_metadata();
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         ingest(
             &Config::new(),
             &json!({"detail":{"speed_pattern_stages":[{"rpm_min":8},{"rpm_min":8,"status":"ok"}]}}),
@@ -1894,7 +1895,7 @@ mod tests_nested_ingest_evolution {
     #[test]
     fn denied_mixed_row_does_not_poison_later_compatible_row() {
         let mut metadata = speed_pattern_stages_metadata();
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         let err = ingest(
             &Config::new(),
             &json!({"detail":{"speed_pattern_stages":[{"rpm_min":8},{"rpm_min":1.5}]}}),
@@ -1919,7 +1920,7 @@ mod tests_nested_ingest_evolution {
     #[test]
     fn flatten_metadata_after_denied_mixed_row_stays_integer() {
         let mut metadata = speed_pattern_stages_metadata();
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         let _ = ingest(
             &Config::new(),
             &json!({"detail":{"speed_pattern_stages":[{"rpm_min":8},{"rpm_min":1.5}]}}),
@@ -1984,7 +1985,7 @@ mod tests_nested_ingest_evolution {
         use std::sync::Arc;
 
         let mut metadata = speed_pattern_stages_metadata();
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         let live = ingest(
             &Config::new(),
             &json!({"detail":{"speed_pattern_stages":[{"rpm_min":8},{"rpm_min":16}]}}),
@@ -2046,7 +2047,7 @@ mod tests_nested_ingest_evolution {
             scalar("docket_plant_code", SkipprDataType::Integer),
         );
         let mut metadata = root_with_record("detail", children);
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         let live = ingest(
             &Config::new(),
             &json!({"detail":{"docket_aggregate_size_code":"20mm","docket_plant_code":"I312"}}),
@@ -2116,7 +2117,7 @@ mod tests_nested_ingest_evolution {
             code_leaf.map(|leaf| leaf.types.clone()),
         );
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let digit_row = ingest(&Config::new(), &digit, fields, &ns, &mut updated, true)
             .expect("digit-looking JSON string must ingest against the pinned integer");
         let mixed_row = ingest(
@@ -2215,7 +2216,7 @@ mod tests_set_date {
 
         let value = Value::String(String::from(date_str));
 
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = set_date(
             field,
@@ -2250,7 +2251,7 @@ mod tests_set_date {
 
         let value = Value::String(String::from(date_str));
 
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = set_date(
             field,
@@ -2286,7 +2287,7 @@ mod tests_set_date {
 
         let value = Value::String(String::from(date_str));
 
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = set_date(
             field,
@@ -2312,7 +2313,7 @@ mod tests_set_date {
         let field = "test_field";
         let format_name = AnalyseSchema::is_valid_date("2023-05-21 12:34:56").unwrap();
         let mut meta = generate_metadata(field, format_name);
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         let result = set_date(
             field,
             &serde_json::json!("20mm"),
@@ -2364,6 +2365,7 @@ mod test_smoke_tests {
     use crate::discover::AnalyseSchema;
     use crate::helpers::configuration::Config;
 
+    use super::SchemaUpdate;
     use crate::ingest::ingest::ingest;
 
     use crate::serdes::json::SerdeJson;
@@ -2465,7 +2467,7 @@ mod test_smoke_tests {
 
         let records: Vec<Value> = SerdeJson::deserialize(&Config::new(), str);
 
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         // NOTE: This schema is assert tested in discovery
         let ingest_value = ingest(
@@ -2594,7 +2596,7 @@ mod test_smoke_tests {
                 fields.keys().collect::<Vec<_>>()
             );
         }
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
         let ingested = ingest(
             &Config::new(),
             &later,

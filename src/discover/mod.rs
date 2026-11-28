@@ -63,6 +63,26 @@ pub enum DateParserKind {
     RFC3339,
 }
 
+/// Ingest-time schema evolution signal. `Evolved` is the slow-worker branch that
+/// persists the schema family, then publishes dest Arrow so compact and the
+/// data sink apply the same backward-compatible schema.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SchemaUpdate {
+    #[default]
+    Unchanged,
+    Evolved,
+}
+
+impl SchemaUpdate {
+    pub fn mark_evolved(&mut self) {
+        *self = SchemaUpdate::Evolved;
+    }
+
+    pub fn is_evolved(self) -> bool {
+        matches!(self, SchemaUpdate::Evolved)
+    }
+}
+
 #[allow(dead_code)]
 pub fn discover_ingest(
     config: &Config,
@@ -71,7 +91,7 @@ pub fn discover_ingest(
     _parent_field: Option<&str>,
     parent_data_type: Option<&str>,
     metadata: &mut HashMap<String, Metadata>,
-    updated_schema: &mut String,
+    updated_schema: &mut SchemaUpdate,
 ) -> String {
     let _foo: AnalyseSchema = AnalyseSchema { i: 0 };
 
@@ -106,7 +126,7 @@ pub fn discover_ingest(
     //     field, discoverd_data_type
     // );
 
-    *updated_schema = "yes".to_string();
+    updated_schema.mark_evolved();
 
     // Derive parser kind once per field to avoid repeated string scans in ingest
     if discoverd_data_type == SkipprDataType::Date {
@@ -4289,7 +4309,7 @@ mod tests_roundtrip {
         value: &serde_json::Value,
         metadata: &mut HashMap<String, Metadata>,
     ) {
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         discover_ingest(
             &Config::new(),
             field,
@@ -4331,7 +4351,7 @@ mod tests_roundtrip {
             SkipprDataType::String
         );
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let r = Evolution::evolve_field(
             &Config::new(),
             &"x".to_string(),
@@ -4355,7 +4375,7 @@ mod tests_roundtrip {
         let mut metadata: HashMap<String, Metadata> = HashMap::new();
         discover_field("data", &json!("simple_string"), &mut metadata);
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let r = Evolution::evolve_field(
             &Config::new(),
             &"data".to_string(),
@@ -4396,7 +4416,7 @@ mod tests_roundtrip {
             SkipprDataType::String
         );
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         if let Some(outer_mut) = metadata.get_mut("outer") {
             let _ = Evolution::evolve_field(
                 &Config::new(),
@@ -4432,7 +4452,7 @@ mod tests_roundtrip {
         let mut metadata: HashMap<String, Metadata> = HashMap::new();
         discover_field("val", &json!("text"), &mut metadata);
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let r1 = Evolution::evolve_field(
             &Config::new(),
             &"val".to_string(),
@@ -4484,7 +4504,7 @@ mod tests_roundtrip {
         discover_field("name", &json!("alice"), &mut metadata);
         discover_field("meta", &json!("some_string"), &mut metadata);
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let _ = Evolution::evolve_field(
             &Config::new(),
             &"meta".to_string(),
@@ -4547,14 +4567,14 @@ mod tests_discover_proptest {
         #[test]
         fn discover_ingest_never_panics(value in arb_json_value()) {
             let mut metadata: HashMap<std::string::String, Metadata> = HashMap::new();
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             let _ = discover_ingest(&Config::new(), "test_field", &value, None, None, &mut metadata, &mut updated);
         }
 
         #[test]
         fn discovered_type_is_valid(value in arb_json_value()) {
             let mut metadata: HashMap<std::string::String, Metadata> = HashMap::new();
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             discover_ingest(&Config::new(), "test_field", &value, None, None, &mut metadata, &mut updated);
 
             if let Some(md) = metadata.get("test_field") {
@@ -4588,7 +4608,7 @@ mod tests_discover_proptest {
             breaking in arb_json_value(),
         ) {
             let mut metadata: HashMap<std::string::String, Metadata> = HashMap::new();
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             discover_ingest(&Config::new(), "f", &initial, None, None, &mut metadata, &mut updated);
 
             let _ = crate::discover::evolution::Evolution::evolve_field(

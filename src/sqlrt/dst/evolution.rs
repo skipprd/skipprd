@@ -177,7 +177,7 @@ fn e_nested_leaf_type_split_must_not_evolve_parent_record() {
     parent.fields = Box::new(children);
     let mut metadata = HashMap::new();
     metadata.insert("detail".into(), parent);
-    let mut updated = "no".to_string();
+    let mut updated = crate::discover::SchemaUpdate::Unchanged;
     let resolved = set_value(
         &Config::new(),
         "record",
@@ -232,7 +232,7 @@ fn e_nested_leaf_type_split_must_not_evolve_parent_record() {
             fields.keys().collect::<Vec<_>>()
         );
     }
-    let mut updated = "no".to_string();
+    let mut updated = crate::discover::SchemaUpdate::Unchanged;
     let later = json!({
         "version": "0",
         "id": "2cbc9030-adbe-afe2-b6be-c879f6eed5f5",
@@ -285,7 +285,7 @@ fn e_array_of_records_leaf_type_split_denied() {
     arr.fields.insert("0".into(), elem);
     let mut metadata = HashMap::new();
     metadata.insert("aggregate".into(), arr);
-    let mut updated = "no".to_string();
+    let mut updated = crate::discover::SchemaUpdate::Unchanged;
     let err = set_value(
         &Config::new(),
         "array",
@@ -330,7 +330,7 @@ fn e_primitive_array_mixed_types_denied() {
     arr.enabled = true;
     let mut metadata = HashMap::new();
     metadata.insert("codes".into(), arr);
-    let mut updated = "no".to_string();
+    let mut updated = crate::discover::SchemaUpdate::Unchanged;
     let err = ingest(
         &Config::new(),
         &json!({"codes": [1234, "BWL"]}),
@@ -380,7 +380,7 @@ fn e_flattened_array_index_mixed_leaf_denied() {
     detail.fields = Box::new(children);
     let mut metadata = HashMap::new();
     metadata.insert("detail".into(), detail);
-    let mut updated = "no".to_string();
+    let mut updated = crate::discover::SchemaUpdate::Unchanged;
     let err = ingest(
         &Config::new(),
         &json!({"detail":{"speed_pattern_stages":[{"rpm_min":8},{"rpm_min":1.5}]}}),
@@ -417,7 +417,7 @@ fn e_leaf_split_then_fast_apply() {
     parent.fields = Box::new(children);
     let mut metadata = HashMap::new();
     metadata.insert("detail".into(), parent);
-    let mut updated = "no".to_string();
+    let mut updated = crate::discover::SchemaUpdate::Unchanged;
     set_value(
         &Config::new(),
         "record",

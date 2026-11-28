@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Ingest schema evolution persists the Skippr Store schema family before dest Arrow is installed, so compact and the data sink publish that same backward-compatible schema. `updated_schema` is `SchemaUpdate::{Unchanged, Evolved}`.
+
 ## [16.0.13] - 2026-11-24
 
 ### Changed

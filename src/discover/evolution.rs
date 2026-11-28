@@ -1,4 +1,5 @@
 use crate::discover::PipelineMetadata;
+pub(crate) use crate::discover::SchemaUpdate;
 use crate::discover::{AnalyseSchema, Metadata, SkipprDataType, LAST_SUCCESSFUL_EVOLUTION};
 use crate::helpers::configuration::Config;
 use crate::ingest::fast_ingest::fast_set_value;
@@ -121,7 +122,7 @@ impl Evolution {
         // Create new, evolved field. Will ensure field is included in schemas
         let temp_feild_name = &format!("{}_{}", field, "unknown");
 
-        let mut update_schmea_mock = "no".to_string();
+        let mut update_schmea_mock = SchemaUpdate::Unchanged;
 
         discover_ingest(
             config,
@@ -169,7 +170,7 @@ impl Evolution {
         parent_field: Option<&str>,
         parent_data_type: Option<&str>,
         metadata: &mut HashMap<String, Metadata>,
-        updated_schema: &mut String,
+        updated_schema: &mut SchemaUpdate,
         flatten: bool,
     ) -> Result<ResolvedFieldValue, Box<dyn std::error::Error>> {
         // println!("Handling value error for field: '{}'", field);
@@ -189,7 +190,7 @@ impl Evolution {
             match metadata.get(field).unwrap().evolution.get(new_feild_name) {
                 Some(_evolution) => {
                     if discoverd_data_type == SkipprDataType::Array {
-                        *updated_schema = "yes".to_string();
+                        updated_schema.mark_evolved();
 
                         Evolution::evolve_array_field(
                             config,
@@ -206,7 +207,7 @@ impl Evolution {
                 }
                 None => {
                     if discoverd_data_type == SkipprDataType::Array {
-                        *updated_schema = "yes".to_string();
+                        updated_schema.mark_evolved();
 
                         Evolution::evolve_array_field(
                             config,
@@ -227,12 +228,12 @@ impl Evolution {
                         field, discoverd_data_type
                     );
 
-                    *updated_schema = "yes".to_string();
+                    updated_schema.mark_evolved();
 
                     // Create new, evolved field. Will ensure field is included in schemas
                     let new_feild_name = &format!("{}_{}", field, discoverd_data_type);
 
-                    let mut update_schmea_mock = "no".to_string();
+                    let mut update_schmea_mock = SchemaUpdate::Unchanged;
 
                     discover_ingest(
                         config,
@@ -333,7 +334,7 @@ impl Evolution {
                                 Some(Ok(ResolvedFieldValue::new(new_field.clone(), v.value)));
                         }
                         Err(_) => {
-                            let mut updated = "no".to_string();
+                            let mut updated = SchemaUpdate::Unchanged;
                             discover_ingest(
                                 config,
                                 &new_field,
@@ -420,7 +421,7 @@ impl Evolution {
                             ));
                         }
                         Err(first_err) => {
-                            let mut updated = "no".to_string();
+                            let mut updated = SchemaUpdate::Unchanged;
                             discover_ingest(
                                 config,
                                 &evolution.new_field,
@@ -1152,7 +1153,7 @@ mod tests_evolve_field {
         let field = "test_field".to_string();
         let value = Value::String("12356789101112".to_string());
         let flatten = false;
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -1198,7 +1199,7 @@ mod tests_evolve_field {
         let field = "test_field".to_string();
         let value = Value::Number(serde_json::Number::from(10));
         let flatten = false;
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -1246,7 +1247,7 @@ mod tests_evolve_field {
         let value = Value::Bool(true);
         let flatten = false;
 
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -1292,7 +1293,7 @@ mod tests_evolve_field {
         let field = "test_field".to_string();
         let value = Value::Null;
         let flatten = false;
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -1336,7 +1337,7 @@ mod tests_evolve_field {
         let value = Value::Array(vec![Value::String("test".to_string())]);
         let flatten = false;
 
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -1390,7 +1391,7 @@ mod tests_evolve_field {
             .as_object_mut()
             .unwrap()
             .insert("test2".to_string(), Value::String("test2".to_string()));
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -1446,7 +1447,7 @@ mod tests_evolve_field {
         );
         let value = Value::Object(complex_struct);
         let flatten = false;
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -2437,7 +2438,7 @@ mod tests_evolution_proptest {
             f.out_field_name = "test_field".to_string();
             metadata.insert("test_field".to_string(), f);
 
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             let _ = Evolution::evolve_field(
                 &Config::new(), &"test_field".to_string(),
                 &value,
@@ -2459,7 +2460,7 @@ mod tests_evolution_proptest {
             f.out_field_name = "test_field".to_string();
             metadata.insert("test_field".to_string(), f);
 
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             let _ = Evolution::evolve_field(
                 &Config::new(), &"test_field".to_string(),
                 &value,
@@ -2484,7 +2485,7 @@ mod tests_evolution_proptest {
             f.out_field_name = "n".to_string();
             metadata.insert("n".to_string(), f);
 
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             let _ = Evolution::evolve_field(
                 &Config::new(), &"n".to_string(),
                 &nested,
@@ -2550,7 +2551,7 @@ mod tests_evolution_edge_cases {
         f.out_field_name = "test_field".to_string();
         metadata.insert("test_field".to_string(), f);
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let _ = Evolution::evolve_field(
             &Config::new(),
             &"test_field".to_string(),
@@ -2572,7 +2573,7 @@ mod tests_evolution_edge_cases {
         f.out_field_name = "test_field".to_string();
         metadata.insert("test_field".to_string(), f);
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let _ = Evolution::evolve_field(
             &Config::new(),
             &"test_field".to_string(),
@@ -2594,7 +2595,7 @@ mod tests_evolution_edge_cases {
         metadata.insert("big".to_string(), f);
 
         let val = json!(i64::MAX);
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let _ = Evolution::evolve_field(
             &Config::new(),
             &"big".to_string(),
@@ -2657,7 +2658,7 @@ mod tests_evolution_edge_cases {
         metadata.insert("deep".to_string(), f);
 
         let val = json!({"a": {"b": {"c": {}}}});
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let _ = Evolution::evolve_field(
             &Config::new(),
             &"deep".to_string(),

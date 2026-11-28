@@ -807,8 +807,6 @@ mod tests {
     #[test]
     fn test_fast_set_date_with_valid_date() {
         let _foo: AnalyseSchema = AnalyseSchema { i: 0 };
-        let _updated_schema = "no".to_string();
-
         let field = "test_field";
 
         let date_str = "2023-05-21 12:34:56";
@@ -832,8 +830,6 @@ mod tests {
     #[test]
     fn test_fast_set_date_with_valid_iso_date() {
         let _foo: AnalyseSchema = AnalyseSchema { i: 0 };
-        let _updated_schema = "no".to_string();
-
         let field = "test_field";
 
         // let date_str = "2023-05-23T07:09:03.000Z";
@@ -863,8 +859,6 @@ mod tests {
     #[test]
     fn test_fast_set_date_with_valid_iso_timezone_date() {
         let _foo: AnalyseSchema = AnalyseSchema { i: 0 };
-        let _updated_schema = "no".to_string();
-
         let field = "test_field";
 
         let date_str = "2023-12-11T15:49:31+01:00";
@@ -1827,7 +1821,7 @@ mod tests_process_record_field {
             .fields
             .get("docket_aggregate_size_code_string")
             .is_none());
-        let mut updated = "no".to_string();
+        let mut updated = crate::discover::SchemaUpdate::Unchanged;
         crate::ingest::ingest::set_value(
             &Config::new(),
             "record",
@@ -1870,7 +1864,7 @@ mod tests_process_record_field {
             false,
         )
         .expect_err("fast path must miss mixed primitive arrays");
-        let mut updated = "no".to_string();
+        let mut updated = crate::discover::SchemaUpdate::Unchanged;
         let err = crate::ingest::ingest::ingest(
             &Config::new(),
             &json!({"codes": [1234, "BWL"]}),

@@ -1,5 +1,7 @@
 use crate::buffer::BufferChunker;
-use crate::discover::{AnalyseSchema, Metadata, PipelineMetadata, NUM_ANALYSED_RECORDS};
+use crate::discover::{
+    AnalyseSchema, Metadata, PipelineMetadata, SchemaUpdate, NUM_ANALYSED_RECORDS,
+};
 use crate::helpers::configuration::Config;
 use crate::helpers::offsets::{OffsetKey, OffsetValue, Offsets};
 use crate::helpers::{Helpers, IngestTransformSnapshot};
@@ -197,7 +199,7 @@ fn ensure_slow_ingest_worker(config: &Config) {
                     .metadata
                     .insert(task.namespace.clone(), Metadata::new().unwrap());
             }
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             let mut payload = task.record.inner().clone();
             if let Some(ns_meta) = md_local.metadata.get(&task.namespace) {
                 match md_local.output(&task.namespace) {
@@ -248,19 +250,19 @@ fn ensure_slow_ingest_worker(config: &Config) {
 
             let result = match ingest_result {
                 Ok(v) => {
-                    if updated == "yes" {
-                        // Monotonic schema evolution is an ingest-time contract:
-                        // this per-namespace worker is the only place that mutates
-                        // metadata for incoming records. Normalize field identity
-                        // and publish Arrow templates. Dest tables are created
-                        // on the first compact of the namespace.
+                    if updated.is_evolved() {
+                        // Monotonic, backward-compatible evolution. This worker is
+                        // the only place incoming records mutate namespace metadata.
+                        // Persist the schema family before any dest reader (Arrow
+                        // cache, compact, data sink) observes it. Compact publishes
+                        // the new version with InstallSchemaDelta; the sink adds
+                        // the new fields, then writes the file.
                         match md_local.normalize_namespace(&task.namespace) {
                             Ok(_) => {
-                                METADATA.store(Arc::new(md_local.clone()));
-                                if let Err(err) = Ingest::prepare_arrow_schema_with_metadata(
+                                if let Err(err) = Ingest::published_arrow_schema(
                                     &worker_config,
-                                    &task.namespace,
                                     &md_local,
+                                    &task.namespace,
                                 ) {
                                     Err(slow_ingest_evolution_error(
                                         &task.namespace,
@@ -269,7 +271,20 @@ fn ensure_slow_ingest_worker(config: &Config) {
                                 } else {
                                     let _permit = METADATA_WRITE_SEM.acquire().await;
                                     match worker_config.set_metadata(&md_local, false).await {
-                                        Ok(()) => Ok(v),
+                                        Ok(()) => {
+                                            METADATA.store(Arc::new(md_local.clone()));
+                                            match Ingest::prepare_arrow_schema_with_metadata(
+                                                &worker_config,
+                                                &task.namespace,
+                                                &md_local,
+                                            ) {
+                                                Ok(_) => Ok(v),
+                                                Err(err) => Err(slow_ingest_evolution_error(
+                                                    &task.namespace,
+                                                    &err.to_string(),
+                                                )),
+                                            }
+                                        }
                                         Err(err) => {
                                             Err(slow_ingest_evolution_error(&task.namespace, &err))
                                         }
@@ -3765,8 +3780,6 @@ impl Ingest {
 
         let _aprox_now = SystemTime::now();
 
-        let _updated_schema = "no".to_string();
-
         if Config::debug_enabled() || Config::log_wal_enabled() {
             let input_bytes: usize = datas.iter().map(|batch| batch.bytes).sum();
             let input_sample: Vec<String> = datas
@@ -5250,6 +5263,25 @@ mod warm_output_schemas_tests {
             !body.contains("warn!"),
             "must not warn-and-continue past dest fold errors"
         );
+    }
+
+    #[test]
+    fn evolved_schema_persists_before_dest_arrow_install() {
+        let src = include_str!("ingest_work.rs");
+        let worker = src
+            .split("if updated.is_evolved()")
+            .nth(1)
+            .expect("evolved branch");
+        let body = &worker[..worker.find("Err(err) => Err(err)").unwrap_or(worker.len())];
+        let persist = body.find("set_metadata").expect("persist");
+        let memory = body.find("METADATA.store").expect("memory install");
+        let arrow = body
+            .find("prepare_arrow_schema_with_metadata")
+            .expect("arrow install");
+        let validate = body.find("published_arrow_schema").expect("validate");
+        assert!(validate < persist, "dest must be publishable before commit");
+        assert!(persist < memory, "Fjall commit precedes memory dest");
+        assert!(memory < arrow, "Arrow install follows the committed schema");
     }
 
     #[tokio::test]
