@@ -290,10 +290,10 @@ async fn table_size(client: &Client, table_name: &str) -> io::Result<(i64, i64)>
     let row = client
         .query_opt(
             "SELECT \
-                (pg_relation_size($1::regclass) / current_setting('block_size')::bigint)::bigint, \
+                (pg_relation_size($1::text::regclass) / current_setting('block_size')::bigint)::bigint, \
                 GREATEST(reltuples, 0)::bigint \
              FROM pg_class \
-             WHERE oid = $1::regclass",
+             WHERE oid = $1::text::regclass",
             &[&table_name],
         )
         .await
@@ -362,5 +362,18 @@ mod tests {
         let prod = src.split("#[cfg(test)]").next().expect("production source");
         assert!(!prod.contains("Ok((1, 0))"));
         assert!(prod.contains("was not found for snapshot sizing"));
+    }
+
+    #[test]
+    fn table_size_binds_table_name_as_text() {
+        let src = include_str!("snapshot.rs");
+        let prod = src.split("#[cfg(test)]").next().expect("production source");
+        assert!(
+            prod.contains("$1::text::regclass"),
+            "tokio-postgres serializes &str as text, not oid/regclass"
+        );
+        assert!(!prod
+            .replace("$1::text::regclass", "")
+            .contains("$1::regclass"));
     }
 }

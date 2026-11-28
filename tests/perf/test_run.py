@@ -203,6 +203,9 @@ class PerfCatalogTests(unittest.TestCase):
         self.assertIn('kind == "ingest_pg_snapshot"', runner)
         self.assertIn("cdc_mode: snapshot", runner)
         self.assertIn("Clickhouse:", runner)
+        self.assertNotIn("bitnami/kafka:3.7", runner)
+        self.assertIn("bitnamilegacy/kafka:3.7", runner)
+        self.assertIn("CLICKHOUSE_SKIP_USER_SETUP=1", runner)
         workflow = (REPO_ROOT / ".github" / "workflows" / "skippr-regression.yml").read_text(
             encoding="utf-8"
         )

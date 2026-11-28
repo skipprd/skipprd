@@ -538,7 +538,7 @@ def start_kafka() -> str:
         "KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER",
         "-e",
         "KAFKA_CFG_INTER_BROKER_LISTENER_NAME=PLAINTEXT",
-        "bitnami/kafka:3.7",
+        "bitnamilegacy/kafka:3.7",
     ]
     subprocess.run(cmd, check=True)
     try:
@@ -593,6 +593,8 @@ def start_clickhouse() -> None:
             CH_CONTAINER,
             "-p",
             f"{CH_HTTP_PORT}:8123",
+            "-e",
+            "CLICKHOUSE_SKIP_USER_SETUP=1",
             "clickhouse/clickhouse-server:24.8",
         ],
         check=True,
