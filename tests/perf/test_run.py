@@ -206,6 +206,7 @@ class PerfCatalogTests(unittest.TestCase):
         self.assertNotIn("bitnami/kafka:3.7", runner)
         self.assertIn("bitnamilegacy/kafka:3.7", runner)
         self.assertIn("CLICKHOUSE_SKIP_USER_SETUP=1", runner)
+        self.assertNotIn("api_version_auto_timeout_ms", runner)
         workflow = (REPO_ROOT / ".github" / "workflows" / "skippr-regression.yml").read_text(
             encoding="utf-8"
         )

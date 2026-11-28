@@ -551,7 +551,6 @@ def start_kafka() -> str:
         try:
             producer = KafkaProducer(
                 bootstrap_servers=brokers,
-                api_version_auto_timeout_ms=2000,
                 request_timeout_ms=5000,
             )
             producer.close()
