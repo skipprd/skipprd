@@ -1222,6 +1222,16 @@ class PerfWorkflowContractTests(unittest.TestCase):
         self.assertIn('"AWS_EC2_METADATA_DISABLED": "true"', chunk)
         self.assertIn('"AWS_DEFAULT_REGION": "us-east-1"', chunk)
 
+    def test_ddb_local_env_does_not_hijack_s3(self) -> None:
+        src = (HARNESS_DIR / "run.py").read_text(encoding="utf-8")
+        start = src.index("def ddb_local_env")
+        chunk = src[start : src.index("\n\ndef ", start)]
+        self.assertIn("AWS_ENDPOINT_URL_DYNAMODB", chunk)
+        self.assertNotIn('"AWS_ENDPOINT_URL"', chunk)
+        self.assertNotIn('"AWS_ACCESS_KEY_ID"', chunk)
+        self.assertIn("def apply_ddb_local_env", src)
+        self.assertIn("env.setdefault", src)
+
 
 if __name__ == "__main__":
     unittest.main()

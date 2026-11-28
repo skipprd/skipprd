@@ -496,17 +496,20 @@ def stop_ddb() -> None:
 
 
 def ddb_local_env(port: int, skipprlake_token: str) -> dict[str, str]:
-    endpoint = f"http://127.0.0.1:{port}"
+    """DynamoDB Local for SkipprLake. Do not set AWS_ENDPOINT_URL: that hijacks S3."""
     return {
-        "AWS_ENDPOINT_URL_DYNAMODB": endpoint,
-        "AWS_ENDPOINT_URL": endpoint,
-        "AWS_ACCESS_KEY_ID": "local",
-        "AWS_SECRET_ACCESS_KEY": "local",
+        "AWS_ENDPOINT_URL_DYNAMODB": f"http://127.0.0.1:{port}",
         "AWS_REGION": "us-east-1",
         "AWS_DEFAULT_REGION": "us-east-1",
         "AWS_EC2_METADATA_DISABLED": "true",
         "SKIPPRLAKE_TOKEN": skipprlake_token,
     }
+
+
+def apply_ddb_local_env(env: dict[str, str], port: int, skipprlake_token: str) -> None:
+    env.update(ddb_local_env(port, skipprlake_token))
+    env.setdefault("AWS_ACCESS_KEY_ID", "local")
+    env.setdefault("AWS_SECRET_ACCESS_KEY", "local")
 
 
 def start_kafka() -> str:
@@ -1219,7 +1222,7 @@ def run_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: Pat
         stage_plugins(config, PIPELINE, manifests)
         env = base_env(config, data_dir, manifests)
         if sink == "skipprlake":
-            env.update(ddb_local_env(DDB_PORT, "skippr-perf"))
+            apply_ddb_local_env(env, DDB_PORT, "skippr-perf")
         skipprd = skipprd_bin()
         started = time.perf_counter()
         logs = ""
@@ -1802,7 +1805,7 @@ def run_s3_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: 
             }
         )
         if sink == "skipprlake":
-            env.update(ddb_local_env(DDB_PORT, "skippr-perf"))
+            apply_ddb_local_env(env, DDB_PORT, "skippr-perf")
         skipprd = skipprd_bin()
         started = time.perf_counter()
         logs = run_skipprd(
@@ -1872,7 +1875,7 @@ def run_kafka_ingest(
         stage_plugins(config, PIPELINE, manifests)
         env = base_env(config, data_dir, manifests)
         if sink == "skipprlake":
-            env.update(ddb_local_env(DDB_PORT, "skippr-perf"))
+            apply_ddb_local_env(env, DDB_PORT, "skippr-perf")
         skipprd = skipprd_bin()
         started = time.perf_counter()
         logs = run_skipprd(
@@ -2020,7 +2023,7 @@ def run_pg_snapshot_ingest(
         stage_plugins(config, PIPELINE, manifests)
         env = base_env(config, data_dir, manifests)
         if sink == "skipprlake":
-            env.update(ddb_local_env(DDB_PORT, "skippr-perf"))
+            apply_ddb_local_env(env, DDB_PORT, "skippr-perf")
         skipprd = skipprd_bin()
         started = time.perf_counter()
         logs = run_skipprd(
