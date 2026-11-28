@@ -886,7 +886,7 @@ impl DataSourceMysqlPlugin {
                     Self::binlog_column_types(&tme, n)?,
                     &mysql_values,
                     format!("mysql://{}/{}", db_name, fq_table),
-                    Some(tme_table.clone()),
+                    Some(offset_key.namespace.clone()),
                     Some(Self::cdc_wal_rows(
                         mutation,
                         event_id.clone(),
@@ -1110,6 +1110,11 @@ mod tests {
         assert_eq!(mysql_table_namespace("orders"), "mysql.orders");
         assert!(prod.contains("mysql_table_namespace(table)"));
         assert!(prod.contains("mysql_table_namespace(&tme_table)"));
+        assert!(
+            !prod.contains("Some(tme_table.clone())"),
+            "binlog IngestBatch namespace must be mysql.orders, not the table name"
+        );
+        assert!(prod.contains("Some(offset_key.namespace.clone())"));
         assert!(!prod.contains("mysql.{}.{}.{}"));
         assert!(!prod.contains("mysql:{}.{}.{}"));
         assert!(!prod.contains("JoinSet"));
