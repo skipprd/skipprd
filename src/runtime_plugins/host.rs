@@ -4336,12 +4336,16 @@ mod tests {
 
     #[test]
     fn unpinned_session_capacity_follows_adapter_limit() {
-        let previous =
+        let previous_child =
             crate::metrics::counters::RUNTIME_SINK_SESSIONS_PER_CHILD_PIN.swap(0, Ordering::SeqCst);
+        let previous_budget = crate::metrics::counters::RUNTIME_SINK_SESSION_BUDGET_PIN
+            .swap(super::MAX_SESSIONS_PER_CHILD, Ordering::SeqCst);
         let eight = super::runtime_sink_session_capacity(8);
         let one = super::runtime_sink_session_capacity(1);
         crate::metrics::counters::RUNTIME_SINK_SESSIONS_PER_CHILD_PIN
-            .store(previous, Ordering::SeqCst);
+            .store(previous_child, Ordering::SeqCst);
+        crate::metrics::counters::RUNTIME_SINK_SESSION_BUDGET_PIN
+            .store(previous_budget, Ordering::SeqCst);
         assert_eq!(eight, 8);
         assert_eq!(one, 1);
     }
