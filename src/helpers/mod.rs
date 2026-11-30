@@ -342,11 +342,13 @@ impl Helpers {
                 if array.iter().all(Self::is_scalar_value) {
                     result.insert(field_path.clone(), json.clone());
                 } else {
-                    // For arrays of complex types, process each element
+                    let element_fields = metadata
+                        .get("0")
+                        .map(|template| template.fields.as_ref())
+                        .unwrap_or(metadata);
                     for (i, item) in array.iter().enumerate() {
-                        // Use underscore notation
                         let path = format!("{}_{}", field_path, i);
-                        Self::flatten_internal(item, metadata, result, path)?;
+                        Self::flatten_internal(item, element_fields, result, path)?;
                     }
                 }
             }

@@ -269,7 +269,7 @@ fn plan(
         let folded = schema_alter::apply(current, &alter)?;
         planned.push(Planned {
             namespace: stmt.namespace.clone(),
-            output: OutputMetadata::project(&stmt.namespace, &folded, mode),
+            output: OutputMetadata::project(&stmt.namespace, &folded, mode)?,
             committed: CommittedAlter {
                 origin: origin.clone(),
                 seq,

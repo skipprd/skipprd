@@ -106,7 +106,7 @@ Producer batching is fixed in the connector (`linger.ms` 5, `batch.size` 1 MiB, 
 
 **Envelope.** Debezium formats emit `before`, `after`, `source`, `op` (`c`/`u`/`d`/`r`), and `ts_ms`. `source.txId` is the source transaction id when the plugin sent one, otherwise the WAL compaction id. `json` emits the row as JSON. `avro` emits one row as an Avro Object Container File. Headers include `__debezium.source.table`, `__debezium.source.schema`, and `skippr.compaction_id`.
 
-**Transactions.** Each WAL commit is `begin_transaction` … produce … `commit_transaction` on a producer dedicated to that table. Up to eight tables share the child (`max_sessions_per_child = 8`). A failed send aborts the transaction, so `isolation.level=read_committed` consumers do not see a partial commit.
+**Transactions.** Each WAL commit is `begin_transaction` … produce … `commit_transaction` on a producer dedicated to that table. Kafka `transactional.id` is `skippr.{sink}.{table}`. Concurrent compact sessions for that table share the producer (a second `init_transactions` on the same id would fence it). Up to eight tables share the child (`max_sessions_per_child = 8`). A failed send aborts the transaction, so `isolation.level=read_committed` consumers do not see a partial commit.
 
 **Delivery.** A crash after commit and before Skipprd records the ack can republish the same complete transaction. Use the event id (or the Debezium envelope) to ignore duplicates.
 
@@ -117,6 +117,7 @@ Producer batching is fixed in the connector (`linger.ms` 5, `batch.size` 1 MiB, 
 | Errors mention `SSL` or `SASL_SSL` | Current builds don't include TLS for Kafka. | Use a `PLAINTEXT` or `SASL_PLAINTEXT` listener. |
 | `debezium_avro requires schema_registry_url` | Avro needs a registry id for Confluent framing. | Set `schema_registry_url`. |
 | `Kafka sink requires a WAL compaction_id` | The write path skipped grouped context. | Run through `skipprd sync`; do not call the plugin without a compaction id. |
+| Compact fails with `Broken pipe` and the broker logs producer epoch bumps for `skippr.{sink}.{table}` | Two producers called `init_transactions` on the same `transactional.id`. | Current Skipprd single-flights that open. Restart the sync; do not run a second producer with the same id. |
 | Authentication fails | Wrong mechanism or credentials. | Set `sasl_mechanism: PLAIN` and check the password env var. |
 
 ## Next steps

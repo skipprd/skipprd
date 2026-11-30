@@ -368,6 +368,14 @@ pub enum SchemaAlterError {
     ColumnInUse(String),
     #[error("record carries both '{output}' and its source key '{source_key}'")]
     IngestKeyCollision { output: String, source_key: String },
+    #[error(
+        "dest column '{name}' folds from source fields of type {left_type} and {right_type}; out_field_name must be unique"
+    )]
+    DestNameCollision {
+        name: String,
+        left_type: String,
+        right_type: String,
+    },
     #[error("destination does not accept this ALTER: {0}")]
     DestRejects(DestRejection),
     #[error("arrow: {0}")]
@@ -651,37 +659,61 @@ fn take_at_path(root: &mut Metadata, path: &[String]) -> Result<Metadata, Schema
         .ok_or_else(|| SchemaAlterError::ColumnNotFound(path.join(".")))
 }
 
-/// Maps renamed top-level JSON keys back to their source key so a source that
-/// adopted the new name does not discover a sibling column. Built once per
-/// namespace metadata snapshot.
+/// Maps renamed dest JSON keys back to nested source keys so ingest does not
+/// discover a sibling. Built once per namespace metadata snapshot. Walks the
+/// source tree; dest names never become source keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct IngestKeys(HashMap<String, String>);
+pub struct IngestKeys {
+    map: HashMap<String, String>,
+    children: HashMap<String, IngestKeys>,
+}
 
 impl IngestKeys {
     pub fn new(source: &Metadata, output: &Metadata) -> Self {
+        Self::from_level(source, output)
+    }
+
+    fn from_level(source: &Metadata, output: &Metadata) -> Self {
         let source_by_id: HashMap<i32, &String> = source
             .fields
             .iter()
             .filter(|(_, field)| field.field_id != 0)
             .map(|(key, field)| (field.field_id, key))
             .collect();
-        Self(
-            output
-                .fields
-                .iter()
-                .filter(|(_, field)| field.field_id != 0)
-                .filter_map(|(key, field)| {
-                    let name = segment_of(key, field);
-                    let source_key = *source_by_id.get(&field.field_id)?;
-                    (name != source_key && !source.fields.contains_key(name))
-                        .then(|| (name.to_string(), source_key.clone()))
-                })
-                .collect(),
-        )
+        let map = output
+            .fields
+            .iter()
+            .filter(|(_, field)| field.field_id != 0)
+            .filter_map(|(key, field)| {
+                let name = segment_of(key, field);
+                let source_key = *source_by_id.get(&field.field_id)?;
+                (name != source_key && !source.fields.contains_key(name))
+                    .then(|| (name.to_string(), source_key.clone()))
+            })
+            .collect();
+        let mut children = HashMap::new();
+        for (source_key, source_child) in source.fields.iter() {
+            if source_child.fields.is_empty() {
+                continue;
+            }
+            let dest_child = output.fields.get(source_key).or_else(|| {
+                output
+                    .fields
+                    .values()
+                    .find(|field| field.out_field_name == source_child.out_field_name)
+            });
+            if let Some(dest_child) = dest_child {
+                let child = Self::from_level(source_child, dest_child);
+                if !child.is_empty() {
+                    children.insert(source_key.clone(), child);
+                }
+            }
+        }
+        Self { map, children }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.map.is_empty() && self.children.values().all(Self::is_empty)
     }
 
     /// Move renamed keys to their source key. A record carrying both fails.
@@ -689,7 +721,7 @@ impl IngestKeys {
         &self,
         record: &mut serde_json::Map<String, Value>,
     ) -> Result<(), SchemaAlterError> {
-        for (output, source) in &self.0 {
+        for (output, source) in &self.map {
             if let Some(value) = record.remove(output) {
                 if record.contains_key(source) {
                     return Err(SchemaAlterError::IngestKeyCollision {
@@ -698,6 +730,11 @@ impl IngestKeys {
                     });
                 }
                 record.insert(source.clone(), value);
+            }
+        }
+        for (source_key, child) in &self.children {
+            if let Some(Value::Object(nested)) = record.get_mut(source_key) {
+                child.rewrite(nested)?;
             }
         }
         Ok(())
@@ -1052,7 +1089,7 @@ mod tests {
 
     fn host_arrow(meta: &Metadata, mode: FlattenMode) -> Arc<Schema> {
         let out = match mode {
-            FlattenMode::Flat => OutputMetadata::from_flatterened_metadata(meta),
+            FlattenMode::Flat => OutputMetadata::from_flatterened_metadata(meta).unwrap(),
             FlattenMode::Nested => OutputMetadata::from_metadata(meta),
         };
         Arc::new(convert_skippr_to_arrow(out.fields).unwrap())
@@ -1749,6 +1786,36 @@ mod tests {
             keys.rewrite(&mut both),
             Err(SchemaAlterError::IngestKeyCollision { .. })
         ));
+    }
+
+    #[test]
+    fn ingest_keys_rewrite_nested_json() {
+        let source = trips();
+        let (output, _) = log_of(
+            FlattenMode::Nested,
+            &source,
+            &[SchemaAlterOp::Rename {
+                from: "detail.truck_reg".into(),
+                to: "registration".into(),
+            }],
+        );
+        let keys = IngestKeys::new(&source, &output);
+        let mut rec = serde_json::json!({"detail": {"registration": "AB12", "zone": "a"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        keys.rewrite(&mut rec).unwrap();
+        assert_eq!(
+            rec.get("detail")
+                .and_then(Value::as_object)
+                .and_then(|detail| detail.get("truck_reg")),
+            Some(&Value::from("AB12"))
+        );
+        assert!(rec
+            .get("detail")
+            .and_then(Value::as_object)
+            .and_then(|detail| detail.get("registration"))
+            .is_none());
     }
 
     #[test]

@@ -63,6 +63,26 @@ pub enum DateParserKind {
     RFC3339,
 }
 
+/// Ingest-time schema evolution signal. `Evolved` is the slow-worker branch that
+/// persists the schema family, then publishes dest Arrow so compact and the
+/// data sink apply the same backward-compatible schema.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SchemaUpdate {
+    #[default]
+    Unchanged,
+    Evolved,
+}
+
+impl SchemaUpdate {
+    pub fn mark_evolved(&mut self) {
+        *self = SchemaUpdate::Evolved;
+    }
+
+    pub fn is_evolved(self) -> bool {
+        matches!(self, SchemaUpdate::Evolved)
+    }
+}
+
 #[allow(dead_code)]
 pub fn discover_ingest(
     config: &Config,
@@ -71,7 +91,7 @@ pub fn discover_ingest(
     _parent_field: Option<&str>,
     parent_data_type: Option<&str>,
     metadata: &mut HashMap<String, Metadata>,
-    updated_schema: &mut String,
+    updated_schema: &mut SchemaUpdate,
 ) -> String {
     let _foo: AnalyseSchema = AnalyseSchema { i: 0 };
 
@@ -106,7 +126,7 @@ pub fn discover_ingest(
     //     field, discoverd_data_type
     // );
 
-    *updated_schema = "yes".to_string();
+    updated_schema.mark_evolved();
 
     // Derive parser kind once per field to avoid repeated string scans in ingest
     if discoverd_data_type == SkipprDataType::Date {
@@ -233,30 +253,31 @@ impl OutputMetadata {
     /**
      * Recusively convert OutputMetadata to Metadata while flattening the fields
      */
-    pub fn from_flatterened_metadata(metadata: &Metadata) -> OutputMetadata {
+    pub fn from_flatterened_metadata(
+        metadata: &Metadata,
+    ) -> Result<OutputMetadata, schema_alter::SchemaAlterError> {
         let mut flatterened_metadata: OutputMetadata = OutputMetadata::new();
-
-        Metadata::flatten_metadata(metadata, &mut flatterened_metadata);
-
-        flatterened_metadata
+        Metadata::flatten_metadata(metadata, &mut flatterened_metadata)?;
+        Ok(flatterened_metadata)
     }
 
     pub fn from_flatterened_metadata_for_namespace(
         namespace: &str,
         metadata: &Metadata,
-    ) -> OutputMetadata {
-        let mut flatterened_metadata = Self::from_flatterened_metadata(metadata);
+    ) -> Result<OutputMetadata, schema_alter::SchemaAlterError> {
+        let mut flatterened_metadata = Self::from_flatterened_metadata(metadata)?;
         Self::repair_field_identity(namespace, &mut flatterened_metadata);
-        flatterened_metadata
+        Ok(flatterened_metadata)
     }
 
     /// The only published projection of one namespace's output metadata:
-    /// flatten per mode, then repair field identity.
+    /// flatten per mode, then repair field identity. Dest names come from
+    /// source `out_field_name`; dest types from source `determined_type`.
     pub fn project(
         namespace: &str,
         output: &Metadata,
         mode: schema_alter::FlattenMode,
-    ) -> OutputMetadata {
+    ) -> Result<OutputMetadata, schema_alter::SchemaAlterError> {
         match mode {
             schema_alter::FlattenMode::Flat => {
                 Self::from_flatterened_metadata_for_namespace(namespace, output)
@@ -264,7 +285,7 @@ impl OutputMetadata {
             schema_alter::FlattenMode::Nested => {
                 let mut out = Self::from_metadata(output);
                 Self::repair_field_identity(namespace, &mut out);
-                out
+                Ok(out)
             }
         }
     }
@@ -398,11 +419,7 @@ impl crate::discover::PipelineMetadata {
         &self,
         ns: &str,
     ) -> Result<OutputMetadata, schema_alter::SchemaAlterError> {
-        Ok(OutputMetadata::project(
-            ns,
-            &self.output(ns)?,
-            self.flatten_mode(),
-        ))
+        OutputMetadata::project(ns, &self.output(ns)?, self.flatten_mode())
     }
 
     pub fn migrate_persisted_metadata(&mut self) -> bool {
@@ -547,26 +564,35 @@ impl Metadata {
         AnalyseSchema::determine_field_types(config, &mut self.fields, None, flatten);
     }
 
-    /// Returns (field_name, determined_type_name, nullable) for each child field.
+    /// Returns (source_path, determined_type_name, nullable) for every nested
+    /// source field. Paths use source map keys joined with `.`.
     pub fn field_details(&self) -> Vec<(String, String, bool)> {
-        self.fields
-            .iter()
-            .map(|(key, m)| {
-                let name = if m.out_field_name.is_empty() {
-                    key.clone()
-                } else {
-                    m.out_field_name.clone()
-                };
+        let mut rows = Vec::new();
+        Self::collect_field_details(&self.fields, "", &mut rows);
+        rows
+    }
 
-                let type_name = if m.determined_type == SkipprDataType::Unknown {
-                    Self::infer_type_from_counters(&m.types)
-                } else {
-                    m.determined_type.as_str().to_string()
-                };
-
-                (name, type_name, m.nullable)
-            })
-            .collect()
+    fn collect_field_details(
+        fields: &HashMap<String, Metadata>,
+        prefix: &str,
+        rows: &mut Vec<(String, String, bool)>,
+    ) {
+        for (key, m) in fields {
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            let type_name = if m.determined_type == SkipprDataType::Unknown {
+                Self::infer_type_from_counters(&m.types)
+            } else {
+                m.determined_type.as_str().to_string()
+            };
+            rows.push((path.clone(), type_name, m.nullable));
+            if !m.fields.is_empty() {
+                Self::collect_field_details(&m.fields, &path, rows);
+            }
+        }
     }
 
     pub fn migrate_tree(
@@ -727,8 +753,11 @@ impl Metadata {
             .to_string()
     }
 
-    pub fn flatten_metadata(metadata: &Metadata, flattened: &mut OutputMetadata) {
-        Self::_flatten_metadata(metadata, flattened, "".to_string());
+    pub fn flatten_metadata(
+        metadata: &Metadata,
+        flattened: &mut OutputMetadata,
+    ) -> Result<(), schema_alter::SchemaAlterError> {
+        Self::_flatten_metadata(metadata, flattened, "".to_string())
     }
 
     /// Nested flatten names join with `_`. The root namespace node is a table,
@@ -737,7 +766,40 @@ impl Metadata {
         schema_alter::flatten_child_path(field_path, child_out)
     }
 
-    fn _flatten_metadata(metadata: &Metadata, flattened: &mut OutputMetadata, field_path: String) {
+    fn insert_dest_leaf(
+        flattened: &mut OutputMetadata,
+        dest_name: String,
+        source: &Metadata,
+    ) -> Result<(), schema_alter::SchemaAlterError> {
+        if let Some(existing) = flattened.fields.get(&dest_name) {
+            if existing.determined_type == source.determined_type {
+                return Ok(());
+            }
+            return Err(schema_alter::SchemaAlterError::DestNameCollision {
+                name: dest_name,
+                left_type: existing.determined_type.as_str().to_string(),
+                right_type: source.determined_type.as_str().to_string(),
+            });
+        }
+        let mut el = OutputMetadata::new();
+        el.out_field_name = dest_name.clone();
+        el.source_field_name = source.source_field_name.clone();
+        el.determined_type = source.determined_type.clone();
+        el.determined_type_values = source.determined_type_values.clone();
+        el.field_id = source.field_id;
+        el.schema_id = source.schema_id;
+        el.lineage_id = source.lineage_id.clone();
+        el.nullable = source.nullable;
+        el.default_value = source.default_value.clone();
+        flattened.fields.insert(dest_name, el);
+        Ok(())
+    }
+
+    fn _flatten_metadata(
+        metadata: &Metadata,
+        flattened: &mut OutputMetadata,
+        field_path: String,
+    ) -> Result<(), schema_alter::SchemaAlterError> {
         for (_key, val) in metadata.fields.iter() {
             // Special handling for array elements
             if val.determined_type == SkipprDataType::Array && val.fields.contains_key("0") {
@@ -771,21 +833,9 @@ impl Metadata {
                                 &temp_metadata,
                                 flattened,
                                 element_path.clone(),
-                            );
+                            )?;
                         } else {
-                            // Add primitive type to flattened fields
-                            let mut el = OutputMetadata::new();
-                            el.out_field_name = field_element_path.clone();
-                            el.source_field_name = sub_val.source_field_name.clone();
-                            el.determined_type = sub_val.determined_type.clone();
-                            el.determined_type_values = sub_val.determined_type_values.clone();
-                            el.field_id = sub_val.field_id;
-                            el.schema_id = sub_val.schema_id;
-                            el.lineage_id = sub_val.lineage_id.clone();
-                            el.nullable = sub_val.nullable;
-                            el.default_value = sub_val.default_value.clone();
-
-                            flattened.fields.insert(field_element_path.clone(), el);
+                            Self::insert_dest_leaf(flattened, field_element_path, sub_val)?;
                         }
                     }
                 }
@@ -793,20 +843,7 @@ impl Metadata {
                 // Handle primitive arrays that don't have a '0' field
                 // These are arrays of primitive types like double, int, etc.
                 let new_field_path = Self::flatten_child_path(&field_path, &val.out_field_name);
-
-                // Add the primitive array to the flattened fields
-                let mut el = OutputMetadata::new();
-                el.out_field_name = new_field_path.clone();
-                el.source_field_name = val.source_field_name.clone();
-                el.determined_type = val.determined_type.clone();
-                el.determined_type_values = val.determined_type_values.clone();
-                el.field_id = val.field_id;
-                el.schema_id = val.schema_id;
-                el.lineage_id = val.lineage_id.clone();
-                el.nullable = val.nullable;
-                el.default_value = val.default_value.clone();
-
-                flattened.fields.insert(new_field_path.clone(), el);
+                Self::insert_dest_leaf(flattened, new_field_path, val)?;
             } else {
                 // Standard path for non-array fields
                 let new_field_path = Self::flatten_child_path(&field_path, &val.out_field_name);
@@ -815,23 +852,13 @@ impl Metadata {
                     || val.determined_type == SkipprDataType::Map
                     || val.determined_type == SkipprDataType::Array
                 {
-                    Self::_flatten_metadata(val, flattened, new_field_path);
+                    Self::_flatten_metadata(val, flattened, new_field_path)?;
                 } else {
-                    let mut el = OutputMetadata::new();
-                    el.out_field_name = new_field_path.clone();
-                    el.source_field_name = val.source_field_name.clone();
-                    el.determined_type = val.determined_type.clone();
-                    el.determined_type_values = val.determined_type_values.clone();
-                    el.field_id = val.field_id;
-                    el.schema_id = val.schema_id;
-                    el.lineage_id = val.lineage_id.clone();
-                    el.nullable = val.nullable;
-                    el.default_value = val.default_value.clone();
-
-                    flattened.fields.insert(new_field_path.clone(), el);
+                    Self::insert_dest_leaf(flattened, new_field_path, val)?;
                 }
             }
         }
+        Ok(())
     }
 
     /**
@@ -2149,14 +2176,30 @@ impl AnalyseSchema {
     }
 
     pub(crate) fn coerce_to_milli_seconds(v: Value) -> Value {
-        let ts = v.as_i64().unwrap();
+        if let Some(ts) = v.as_i64() {
+            return Self::unix_number_to_milli_i64(ts)
+                .map(Value::from)
+                .unwrap_or(v);
+        }
+        if let Some(f) = v.as_f64() {
+            return Self::unix_float_to_milli(f);
+        }
+        v
+    }
+
+    fn unix_number_to_milli_i64(ts: i64) -> Option<i64> {
         if ts < 10_000_000_000 {
-            match ts.checked_mul(1000) {
-                Some(millis) => millis.into(),
-                None => v,
-            }
+            ts.checked_mul(1000)
         } else {
-            v
+            Some(ts)
+        }
+    }
+
+    fn unix_float_to_milli(f: f64) -> Value {
+        if f.abs() < 10_000_000_000.0 {
+            Value::from((f * 1000.0).round() as i64)
+        } else {
+            Value::from(f.round() as i64)
         }
     }
 
@@ -2307,7 +2350,9 @@ impl AnalyseSchema {
             if field.source_field_name.is_empty() {
                 field.source_field_name = field_name.to_string();
             }
-            field.out_field_name = Helpers::clean_field_name(config, field_name.to_string());
+            if field.out_field_name.is_empty() {
+                field.out_field_name = Helpers::clean_field_name(config, field_name.to_string());
+            }
 
             if field.determined_type == SkipprDataType::Unknown {
                 if !field.types.is_empty() {
@@ -3655,11 +3700,29 @@ mod tests_flatten_metadata {
             .cloned()
             .collect();
         let schema_keys: BTreeSet<_> = OutputMetadata::from_flatterened_metadata(ns)
+            .unwrap()
             .fields
             .values()
             .map(|f| f.out_field_name.clone())
             .collect();
         (json_keys, schema_keys)
+    }
+
+    #[test]
+    fn dest_fold_fails_closed_when_two_source_fields_share_a_dest_name() {
+        use crate::discover::schema_alter::SchemaAlterError;
+        let mut root = named_namespace("");
+        root.fields.insert(
+            "detail_docket_truck_plate".into(),
+            leaf("detail_docket_truck_plate", SkipprDataType::Integer),
+        );
+        let err = OutputMetadata::from_flatterened_metadata(&root).unwrap_err();
+        match err {
+            SchemaAlterError::DestNameCollision { name, .. } => {
+                assert_eq!(name, "detail_docket_truck_plate");
+            }
+            other => panic!("expected DestNameCollision, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3713,6 +3776,7 @@ mod tests_flatten_metadata {
             .cloned()
             .collect();
         let schema_keys: BTreeSet<_> = OutputMetadata::from_flatterened_metadata(&ns)
+            .unwrap()
             .fields
             .values()
             .map(|f| f.out_field_name.clone())
@@ -3730,7 +3794,7 @@ mod tests_flatten_metadata {
         let ns = named_namespace("cloudcycle_docket");
         let event = docket_event();
         let flat = Helpers::flatten(&event, &ns.fields).unwrap();
-        let output = OutputMetadata::from_flatterened_metadata(&ns);
+        let output = OutputMetadata::from_flatterened_metadata(&ns).unwrap();
         let schema = Arc::new(convert_skippr_to_arrow(output.fields).unwrap());
         let mut decoder = ReaderBuilder::new(schema.clone()).build_decoder().unwrap();
         decoder.serialize(&[&flat]).unwrap();
@@ -3792,7 +3856,7 @@ mod tests_flatten_metadata {
 
         let mut flattened: OutputMetadata = OutputMetadata::new();
 
-        Metadata::flatten_metadata(&metadata, &mut flattened);
+        Metadata::flatten_metadata(&metadata, &mut flattened).unwrap();
 
         println!("{:?}", flattened);
 
@@ -3935,7 +3999,7 @@ mod tests_flatten_metadata {
 
         let mut flattened: OutputMetadata = OutputMetadata::new();
 
-        Metadata::flatten_metadata(&metadata.get("schema").unwrap(), &mut flattened);
+        Metadata::flatten_metadata(&metadata.get("schema").unwrap(), &mut flattened).unwrap();
 
         println!("{:?}", flattened);
 
@@ -4035,7 +4099,7 @@ mod tests_flatten_metadata {
         let mut flattened: OutputMetadata = OutputMetadata::new();
 
         // Flatten the metadata
-        Metadata::flatten_metadata(&metadata, &mut flattened);
+        Metadata::flatten_metadata(&metadata, &mut flattened).unwrap();
 
         // The flattened metadata should contain the primitive array field
         println!("Flattened: {:?}", flattened);
@@ -4275,7 +4339,7 @@ mod tests_roundtrip {
         root.fields.insert("items".to_string(), array);
 
         let flattened =
-            OutputMetadata::from_flatterened_metadata_for_namespace("cube_events", &root);
+            OutputMetadata::from_flatterened_metadata_for_namespace("cube_events", &root).unwrap();
         let first = flattened.fields.get("items_0_value").unwrap().field_id;
         let second = flattened.fields.get("items_1_value").unwrap().field_id;
 
@@ -4289,7 +4353,7 @@ mod tests_roundtrip {
         value: &serde_json::Value,
         metadata: &mut HashMap<String, Metadata>,
     ) {
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         discover_ingest(
             &Config::new(),
             field,
@@ -4331,7 +4395,7 @@ mod tests_roundtrip {
             SkipprDataType::String
         );
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let r = Evolution::evolve_field(
             &Config::new(),
             &"x".to_string(),
@@ -4355,7 +4419,7 @@ mod tests_roundtrip {
         let mut metadata: HashMap<String, Metadata> = HashMap::new();
         discover_field("data", &json!("simple_string"), &mut metadata);
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let r = Evolution::evolve_field(
             &Config::new(),
             &"data".to_string(),
@@ -4396,7 +4460,7 @@ mod tests_roundtrip {
             SkipprDataType::String
         );
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         if let Some(outer_mut) = metadata.get_mut("outer") {
             let _ = Evolution::evolve_field(
                 &Config::new(),
@@ -4432,7 +4496,7 @@ mod tests_roundtrip {
         let mut metadata: HashMap<String, Metadata> = HashMap::new();
         discover_field("val", &json!("text"), &mut metadata);
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let r1 = Evolution::evolve_field(
             &Config::new(),
             &"val".to_string(),
@@ -4484,7 +4548,7 @@ mod tests_roundtrip {
         discover_field("name", &json!("alice"), &mut metadata);
         discover_field("meta", &json!("some_string"), &mut metadata);
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let _ = Evolution::evolve_field(
             &Config::new(),
             &"meta".to_string(),
@@ -4547,14 +4611,14 @@ mod tests_discover_proptest {
         #[test]
         fn discover_ingest_never_panics(value in arb_json_value()) {
             let mut metadata: HashMap<std::string::String, Metadata> = HashMap::new();
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             let _ = discover_ingest(&Config::new(), "test_field", &value, None, None, &mut metadata, &mut updated);
         }
 
         #[test]
         fn discovered_type_is_valid(value in arb_json_value()) {
             let mut metadata: HashMap<std::string::String, Metadata> = HashMap::new();
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             discover_ingest(&Config::new(), "test_field", &value, None, None, &mut metadata, &mut updated);
 
             if let Some(md) = metadata.get("test_field") {
@@ -4588,7 +4652,7 @@ mod tests_discover_proptest {
             breaking in arb_json_value(),
         ) {
             let mut metadata: HashMap<std::string::String, Metadata> = HashMap::new();
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             discover_ingest(&Config::new(), "f", &initial, None, None, &mut metadata, &mut updated);
 
             let _ = crate::discover::evolution::Evolution::evolve_field(

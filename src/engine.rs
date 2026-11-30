@@ -349,6 +349,8 @@ fn chaos_mode_delay() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Arrow IPC runtime schema is source shape (parquet columns), not a dest fold.
+/// Dest Iceberg/Arrow is still `OutputMetadata::project` of persisted source.
 fn metadata_from_runtime_output(output: &OutputMetadata) -> Metadata {
     let mut metadata = Metadata::new().expect("new metadata");
     metadata.enabled = true;

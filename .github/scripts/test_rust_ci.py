@@ -355,6 +355,8 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("unsafe_enable_version_guessing", evolve)
         self.assertIn("firmware_revision IS NOT NULL", evolve)
         self.assertNotIn("firmware_revision_decimal", evolve)
+        self.assertIn("metadata show --pipeline bike_hire_evolve", evolve)
+        self.assertIn("published store field", evolve)
         alter = (
             ROOT / ".github" / "actions" / "e2e" / "s3_skipprlake_alter" / "action.yaml"
         ).read_text(encoding="utf-8")

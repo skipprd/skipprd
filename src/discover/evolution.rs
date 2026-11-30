@@ -1,4 +1,5 @@
 use crate::discover::PipelineMetadata;
+pub(crate) use crate::discover::SchemaUpdate;
 use crate::discover::{AnalyseSchema, Metadata, SkipprDataType, LAST_SUCCESSFUL_EVOLUTION};
 use crate::helpers::configuration::Config;
 use crate::ingest::fast_ingest::fast_set_value;
@@ -121,7 +122,7 @@ impl Evolution {
         // Create new, evolved field. Will ensure field is included in schemas
         let temp_feild_name = &format!("{}_{}", field, "unknown");
 
-        let mut update_schmea_mock = "no".to_string();
+        let mut update_schmea_mock = SchemaUpdate::Unchanged;
 
         discover_ingest(
             config,
@@ -169,7 +170,7 @@ impl Evolution {
         parent_field: Option<&str>,
         parent_data_type: Option<&str>,
         metadata: &mut HashMap<String, Metadata>,
-        updated_schema: &mut String,
+        updated_schema: &mut SchemaUpdate,
         flatten: bool,
     ) -> Result<ResolvedFieldValue, Box<dyn std::error::Error>> {
         // println!("Handling value error for field: '{}'", field);
@@ -189,7 +190,7 @@ impl Evolution {
             match metadata.get(field).unwrap().evolution.get(new_feild_name) {
                 Some(_evolution) => {
                     if discoverd_data_type == SkipprDataType::Array {
-                        *updated_schema = "yes".to_string();
+                        updated_schema.mark_evolved();
 
                         Evolution::evolve_array_field(
                             config,
@@ -206,7 +207,7 @@ impl Evolution {
                 }
                 None => {
                     if discoverd_data_type == SkipprDataType::Array {
-                        *updated_schema = "yes".to_string();
+                        updated_schema.mark_evolved();
 
                         Evolution::evolve_array_field(
                             config,
@@ -227,12 +228,12 @@ impl Evolution {
                         field, discoverd_data_type
                     );
 
-                    *updated_schema = "yes".to_string();
+                    updated_schema.mark_evolved();
 
                     // Create new, evolved field. Will ensure field is included in schemas
                     let new_feild_name = &format!("{}_{}", field, discoverd_data_type);
 
-                    let mut update_schmea_mock = "no".to_string();
+                    let mut update_schmea_mock = SchemaUpdate::Unchanged;
 
                     discover_ingest(
                         config,
@@ -333,7 +334,7 @@ impl Evolution {
                                 Some(Ok(ResolvedFieldValue::new(new_field.clone(), v.value)));
                         }
                         Err(_) => {
-                            let mut updated = "no".to_string();
+                            let mut updated = SchemaUpdate::Unchanged;
                             discover_ingest(
                                 config,
                                 &new_field,
@@ -420,7 +421,7 @@ impl Evolution {
                             ));
                         }
                         Err(first_err) => {
-                            let mut updated = "no".to_string();
+                            let mut updated = SchemaUpdate::Unchanged;
                             discover_ingest(
                                 config,
                                 &evolution.new_field,
@@ -510,52 +511,67 @@ pub fn infer_specs_for_record(
     metadata: &HashMap<String, Metadata>,
 ) -> Vec<EvolutionSpec> {
     let mut specs = Vec::new();
-    if let Some(obj) = record.as_object() {
-        for (k, v) in obj.iter() {
-            match metadata.get(k) {
-                None => {
-                    // brand new field
-                    let (req, vals) = infer_required_type(v);
-                    specs.push(EvolutionSpec {
-                        parent: None,
-                        field: k.clone(),
-                        required_type: req,
-                        values_type: vals,
-                    });
+    infer_specs_walk(record, metadata, None, &mut specs);
+    specs
+}
+
+fn infer_specs_walk(
+    record: &serde_json::Value,
+    metadata: &HashMap<String, Metadata>,
+    parent: Option<String>,
+    specs: &mut Vec<EvolutionSpec>,
+) {
+    let Some(obj) = record.as_object() else {
+        return;
+    };
+    for (k, v) in obj.iter() {
+        match metadata.get(k) {
+            None => {
+                let (req, vals) = infer_required_type(v);
+                specs.push(EvolutionSpec {
+                    parent: parent.clone(),
+                    field: k.clone(),
+                    required_type: req,
+                    values_type: vals,
+                });
+            }
+            Some(md) => {
+                if v.is_object() && !md.fields.is_empty() {
+                    let nested_parent = match &parent {
+                        Some(prefix) => format!("{prefix}.{k}"),
+                        None => k.clone(),
+                    };
+                    infer_specs_walk(v, &md.fields, Some(nested_parent), specs);
+                    continue;
                 }
-                Some(md) => {
-                    // existing field but possibly different type -> propose sibling evolution
-                    let analyser = AnalyseSchema { i: 0 };
-                    // Work on a temp copy to reuse resolver
-                    let mut temp = metadata.clone();
-                    let detected = analyser.resolve_field_type(
-                        temp.borrow_mut(),
-                        &k.to_string(),
-                        v.clone().borrow_mut(),
-                    );
-                    if detected != SkipprDataType::Unknown && detected != md.determined_type {
-                        if detected == SkipprDataType::Array {
-                            let (req, vals) = infer_required_type(v);
-                            specs.push(EvolutionSpec {
-                                parent: None,
-                                field: k.clone(),
-                                required_type: req,
-                                values_type: vals,
-                            });
-                        } else {
-                            specs.push(EvolutionSpec {
-                                parent: None,
-                                field: k.clone(),
-                                required_type: detected,
-                                values_type: None,
-                            });
-                        }
+                let analyser = AnalyseSchema { i: 0 };
+                let mut temp = metadata.clone();
+                let detected = analyser.resolve_field_type(
+                    temp.borrow_mut(),
+                    &k.to_string(),
+                    v.clone().borrow_mut(),
+                );
+                if detected != SkipprDataType::Unknown && detected != md.determined_type {
+                    if detected == SkipprDataType::Array {
+                        let (req, vals) = infer_required_type(v);
+                        specs.push(EvolutionSpec {
+                            parent: parent.clone(),
+                            field: k.clone(),
+                            required_type: req,
+                            values_type: vals,
+                        });
+                    } else {
+                        specs.push(EvolutionSpec {
+                            parent: parent.clone(),
+                            field: k.clone(),
+                            required_type: detected,
+                            values_type: None,
+                        });
                     }
                 }
             }
         }
     }
-    specs
 }
 
 fn infer_required_type(value: &serde_json::Value) -> (SkipprDataType, Option<SkipprDataType>) {
@@ -582,6 +598,22 @@ fn infer_required_type(value: &serde_json::Value) -> (SkipprDataType, Option<Ski
     }
 }
 
+fn fields_at_parent<'a>(
+    ns_meta: &'a mut Metadata,
+    parent: Option<&str>,
+) -> Option<&'a mut HashMap<String, Metadata>> {
+    match parent {
+        None => Some(&mut ns_meta.fields),
+        Some(path) => {
+            let mut node = ns_meta;
+            for segment in path.split('.').filter(|segment| !segment.is_empty()) {
+                node = node.fields.get_mut(segment)?;
+            }
+            Some(&mut node.fields)
+        }
+    }
+}
+
 pub fn apply_specs_to_namespace(
     namespace: &str,
     specs: &[EvolutionSpec],
@@ -589,12 +621,8 @@ pub fn apply_specs_to_namespace(
 ) {
     if let Some(ns_meta) = pm.metadata.get_mut(namespace) {
         for s in specs.iter() {
-            let target: &mut HashMap<String, Metadata> = match &s.parent {
-                Some(parent) => match ns_meta.fields.get_mut(parent) {
-                    Some(m) => &mut m.fields,
-                    None => continue,
-                },
-                None => &mut ns_meta.fields,
+            let Some(target) = fields_at_parent(ns_meta, s.parent.as_deref()) else {
+                continue;
             };
             let evolved_name =
                 if s.required_type == SkipprDataType::Array && s.values_type.is_some() {
@@ -609,6 +637,7 @@ pub fn apply_specs_to_namespace(
                 } else {
                     s.required_type.clone()
                 };
+                md.source_field_name = evolved_name.clone();
                 md.out_field_name = evolved_name.clone();
                 md.enabled = true;
                 target.insert(evolved_name, md);
@@ -621,6 +650,34 @@ pub fn apply_specs_to_namespace(
 mod tests_apply_evolution_factory_recordish {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn infer_specs_walks_nested_records() {
+        let mut detail = Metadata::new_with_type(SkipprDataType::Record, "detail");
+        detail.set_field(
+            "jobsite_code",
+            Metadata::new_with_type(SkipprDataType::String, "jobsite_code"),
+        );
+        let mut fields = HashMap::new();
+        fields.insert("detail".into(), detail);
+        let record = json!({
+            "detail": {
+                "jobsite_code": "400992762",
+                "registration": "97AIR"
+            }
+        });
+        let specs = infer_specs_for_record(&record, &fields);
+        assert!(
+            specs.iter().any(|spec| {
+                spec.parent.as_deref() == Some("detail") && spec.field == "registration"
+            }),
+            "{specs:?}"
+        );
+        assert!(
+            !specs.iter().any(|spec| spec.field.contains("detail_")),
+            "nested source must not emit dest-named specs: {specs:?}"
+        );
+    }
 
     fn root_with_water_flowmeter() -> HashMap<String, Metadata> {
         // root namespace fields
@@ -1152,7 +1209,7 @@ mod tests_evolve_field {
         let field = "test_field".to_string();
         let value = Value::String("12356789101112".to_string());
         let flatten = false;
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -1198,7 +1255,7 @@ mod tests_evolve_field {
         let field = "test_field".to_string();
         let value = Value::Number(serde_json::Number::from(10));
         let flatten = false;
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -1246,7 +1303,7 @@ mod tests_evolve_field {
         let value = Value::Bool(true);
         let flatten = false;
 
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -1292,7 +1349,7 @@ mod tests_evolve_field {
         let field = "test_field".to_string();
         let value = Value::Null;
         let flatten = false;
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -1336,7 +1393,7 @@ mod tests_evolve_field {
         let value = Value::Array(vec![Value::String("test".to_string())]);
         let flatten = false;
 
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -1390,7 +1447,7 @@ mod tests_evolve_field {
             .as_object_mut()
             .unwrap()
             .insert("test2".to_string(), Value::String("test2".to_string()));
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -1446,7 +1503,7 @@ mod tests_evolve_field {
         );
         let value = Value::Object(complex_struct);
         let flatten = false;
-        let mut updated_schema = "no".to_string();
+        let mut updated_schema = SchemaUpdate::Unchanged;
 
         let result = Evolution::evolve_field(
             &Config::new(),
@@ -2437,7 +2494,7 @@ mod tests_evolution_proptest {
             f.out_field_name = "test_field".to_string();
             metadata.insert("test_field".to_string(), f);
 
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             let _ = Evolution::evolve_field(
                 &Config::new(), &"test_field".to_string(),
                 &value,
@@ -2459,7 +2516,7 @@ mod tests_evolution_proptest {
             f.out_field_name = "test_field".to_string();
             metadata.insert("test_field".to_string(), f);
 
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             let _ = Evolution::evolve_field(
                 &Config::new(), &"test_field".to_string(),
                 &value,
@@ -2484,7 +2541,7 @@ mod tests_evolution_proptest {
             f.out_field_name = "n".to_string();
             metadata.insert("n".to_string(), f);
 
-            let mut updated = "no".to_string();
+            let mut updated = SchemaUpdate::Unchanged;
             let _ = Evolution::evolve_field(
                 &Config::new(), &"n".to_string(),
                 &nested,
@@ -2550,7 +2607,7 @@ mod tests_evolution_edge_cases {
         f.out_field_name = "test_field".to_string();
         metadata.insert("test_field".to_string(), f);
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let _ = Evolution::evolve_field(
             &Config::new(),
             &"test_field".to_string(),
@@ -2572,7 +2629,7 @@ mod tests_evolution_edge_cases {
         f.out_field_name = "test_field".to_string();
         metadata.insert("test_field".to_string(), f);
 
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let _ = Evolution::evolve_field(
             &Config::new(),
             &"test_field".to_string(),
@@ -2594,7 +2651,7 @@ mod tests_evolution_edge_cases {
         metadata.insert("big".to_string(), f);
 
         let val = json!(i64::MAX);
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let _ = Evolution::evolve_field(
             &Config::new(),
             &"big".to_string(),
@@ -2657,7 +2714,7 @@ mod tests_evolution_edge_cases {
         metadata.insert("deep".to_string(), f);
 
         let val = json!({"a": {"b": {"c": {}}}});
-        let mut updated = "no".to_string();
+        let mut updated = SchemaUpdate::Unchanged;
         let _ = Evolution::evolve_field(
             &Config::new(),
             &"deep".to_string(),

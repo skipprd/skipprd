@@ -89,6 +89,10 @@ struct ProducerPool {
     slots: Arc<std::sync::Mutex<HashMap<String, SlotState>>>,
     clock: AtomicU64,
     leases: Arc<Semaphore>,
+    /// Kafka fences a live producer when a second `init_transactions` runs on
+    /// the same `transactional.id`. Open is therefore one-at-a-time; the table
+    /// slot is the sole owner of that id.
+    open_lock: tokio::sync::Mutex<()>,
 }
 
 struct ProducerLease {
@@ -121,7 +125,89 @@ impl ProducerPool {
             slots: Arc::new(std::sync::Mutex::new(HashMap::new())),
             clock: AtomicU64::new(1),
             leases: Arc::new(Semaphore::new(MAX_PRODUCERS)),
+            open_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    fn lease(
+        &self,
+        table: &str,
+        producer: Arc<Mutex<Box<dyn KafkaTxn>>>,
+        permit: OwnedSemaphorePermit,
+    ) -> ProducerLease {
+        ProducerLease {
+            producer,
+            table: table.to_string(),
+            slots: Arc::clone(&self.slots),
+            _permit: permit,
+        }
+    }
+
+    fn bump_existing(&self, table: &str) -> io::Result<Option<Arc<Mutex<Box<dyn KafkaTxn>>>>> {
+        let mut slots = self
+            .slots
+            .lock()
+            .map_err(|_| io::Error::other("Kafka producer pool lock"))?;
+        let now = self.clock.fetch_add(1, Ordering::Relaxed);
+        match slots.get_mut(table) {
+            Some(slot) => {
+                slot.refcount = slot.refcount.saturating_add(1);
+                slot.last_used = now;
+                Ok(Some(Arc::clone(&slot.producer)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn evict_idle_if_full(slots: &mut HashMap<String, SlotState>) -> io::Result<()> {
+        if slots.len() < MAX_PRODUCERS {
+            return Ok(());
+        }
+        let victim = slots
+            .iter()
+            .filter(|(_, slot)| slot.refcount == 0)
+            .min_by_key(|(_, slot)| slot.last_used)
+            .map(|(name, _)| name.clone());
+        match victim {
+            Some(name) => {
+                slots.remove(&name);
+                Ok(())
+            }
+            None => Err(io::Error::other(
+                "Kafka producer pool has no idle slot to evict; lease accounting bug",
+            )),
+        }
+    }
+
+    fn insert_exclusive(
+        &self,
+        table: &str,
+        producer: Arc<Mutex<Box<dyn KafkaTxn>>>,
+    ) -> io::Result<()> {
+        let mut slots = self
+            .slots
+            .lock()
+            .map_err(|_| io::Error::other("Kafka producer pool lock"))?;
+        if slots.contains_key(table) {
+            return Err(io::Error::other(format!(
+                "Kafka producer pool opened a second producer for table {table}"
+            )));
+        }
+        if slots.len() >= MAX_PRODUCERS {
+            return Err(io::Error::other(
+                "Kafka producer pool is full after open; lease accounting bug",
+            ));
+        }
+        let now = self.clock.fetch_add(1, Ordering::Relaxed);
+        slots.insert(
+            table.to_string(),
+            SlotState {
+                producer,
+                last_used: now,
+                refcount: 1,
+            },
+        );
+        Ok(())
     }
 
     async fn for_table(&self, table: &str) -> io::Result<ProducerLease> {
@@ -131,89 +217,24 @@ impl ProducerPool {
             .acquire_owned()
             .await
             .map_err(|_| io::Error::other("Kafka producer lease semaphore closed"))?;
+        if let Some(producer) = self.bump_existing(table)? {
+            return Ok(self.lease(table, producer, permit));
+        }
+        let _open = self.open_lock.lock().await;
+        if let Some(producer) = self.bump_existing(table)? {
+            return Ok(self.lease(table, producer, permit));
+        }
         {
             let mut slots = self
                 .slots
                 .lock()
                 .map_err(|_| io::Error::other("Kafka producer pool lock"))?;
-            let now = self.clock.fetch_add(1, Ordering::Relaxed);
-            if let Some(slot) = slots.get_mut(table) {
-                slot.refcount = slot.refcount.saturating_add(1);
-                slot.last_used = now;
-                return Ok(ProducerLease {
-                    producer: Arc::clone(&slot.producer),
-                    table: table.to_string(),
-                    slots: Arc::clone(&self.slots),
-                    _permit: permit,
-                });
-            }
-            if slots.len() >= MAX_PRODUCERS {
-                let victim = slots
-                    .iter()
-                    .filter(|(_, slot)| slot.refcount == 0)
-                    .min_by_key(|(_, slot)| slot.last_used)
-                    .map(|(name, _)| name.clone());
-                match victim {
-                    Some(name) => {
-                        slots.remove(&name);
-                    }
-                    None => {
-                        return Err(io::Error::other(
-                            "Kafka producer pool has no idle slot to evict; lease accounting bug",
-                        ));
-                    }
-                }
-            }
+            Self::evict_idle_if_full(&mut slots)?;
         }
-
         let opened = self.factory.open(table).await?;
         let producer = Arc::new(Mutex::new(opened));
-        let mut slots = self
-            .slots
-            .lock()
-            .map_err(|_| io::Error::other("Kafka producer pool lock"))?;
-        let now = self.clock.fetch_add(1, Ordering::Relaxed);
-        if let Some(slot) = slots.get_mut(table) {
-            slot.refcount = slot.refcount.saturating_add(1);
-            slot.last_used = now;
-            return Ok(ProducerLease {
-                producer: Arc::clone(&slot.producer),
-                table: table.to_string(),
-                slots: Arc::clone(&self.slots),
-                _permit: permit,
-            });
-        }
-        if slots.len() >= MAX_PRODUCERS {
-            let victim = slots
-                .iter()
-                .filter(|(_, slot)| slot.refcount == 0)
-                .min_by_key(|(_, slot)| slot.last_used)
-                .map(|(name, _)| name.clone());
-            match victim {
-                Some(name) => {
-                    slots.remove(&name);
-                }
-                None => {
-                    return Err(io::Error::other(
-                        "Kafka producer pool has no idle slot to evict; lease accounting bug",
-                    ));
-                }
-            }
-        }
-        slots.insert(
-            table.to_string(),
-            SlotState {
-                producer: Arc::clone(&producer),
-                last_used: now,
-                refcount: 1,
-            },
-        );
-        Ok(ProducerLease {
-            producer,
-            table: table.to_string(),
-            slots: Arc::clone(&self.slots),
-            _permit: permit,
-        })
+        self.insert_exclusive(table, Arc::clone(&producer))?;
+        Ok(self.lease(table, producer, permit))
     }
 }
 
@@ -278,6 +299,9 @@ fn apply_sasl(kafka_config: &mut ClientConfig, config: &DataSinkKafkaPluginConfi
     }
 }
 
+/// One Kafka `transactional.id` per table. Concurrent compact sessions MUST
+/// share the pooled producer; a second `init_transactions` on this id fences
+/// the live producer and the plugin child dies on Broken pipe.
 fn transactional_id(buffer: &str, table: &str) -> String {
     let raw = format!("skippr.{buffer}.{table}");
     raw.chars()
@@ -1004,12 +1028,26 @@ mod tests {
     struct FakeFactory {
         log: Arc<Mutex<FakeLog>>,
         opens: AtomicUsize,
+        open_hold: Option<Arc<tokio::sync::Mutex<()>>>,
+    }
+
+    impl FakeFactory {
+        fn new(log: Arc<Mutex<FakeLog>>) -> Arc<Self> {
+            Arc::new(Self {
+                log,
+                opens: AtomicUsize::new(0),
+                open_hold: None,
+            })
+        }
     }
 
     #[async_trait]
     impl KafkaFactory for FakeFactory {
         async fn open(&self, _table: &str) -> io::Result<Box<dyn KafkaTxn>> {
             self.opens.fetch_add(1, Ordering::SeqCst);
+            if let Some(hold) = &self.open_hold {
+                let _gate = hold.lock().await;
+            }
             Ok(Box::new(FakeTxn {
                 log: Arc::clone(&self.log),
             }))
@@ -1088,10 +1126,7 @@ mod tests {
     #[tokio::test]
     async fn grouped_write_is_one_kafka_transaction() {
         let log = Arc::new(Mutex::new(FakeLog::default()));
-        let factory = Arc::new(FakeFactory {
-            log: Arc::clone(&log),
-            opens: AtomicUsize::new(0),
-        });
+        let factory = FakeFactory::new(Arc::clone(&log));
         let sink = plugin(KafkaSinkFormat::DebeziumJson, factory);
         let refs = vec![wal_ref("public.orders")];
         let ctx = write_ctx("wal-commit-1", "public.orders", &refs, None);
@@ -1132,10 +1167,7 @@ mod tests {
     #[tokio::test]
     async fn source_tx_id_groups_contiguous_rows() {
         let log = Arc::new(Mutex::new(FakeLog::default()));
-        let factory = Arc::new(FakeFactory {
-            log: Arc::clone(&log),
-            opens: AtomicUsize::new(0),
-        });
+        let factory = FakeFactory::new(Arc::clone(&log));
         let sink = plugin(KafkaSinkFormat::Json, factory);
         let refs = vec![wal_ref("public.orders")];
         let cdc_ctx = cdc(vec![
@@ -1165,10 +1197,7 @@ mod tests {
     #[tokio::test]
     async fn interleaved_source_tx_id_fails_closed() {
         let log = Arc::new(Mutex::new(FakeLog::default()));
-        let factory = Arc::new(FakeFactory {
-            log,
-            opens: AtomicUsize::new(0),
-        });
+        let factory = FakeFactory::new(log);
         let sink = plugin(KafkaSinkFormat::Json, factory);
         let refs = vec![wal_ref("public.orders")];
         let cdc_ctx = cdc(vec![
@@ -1190,10 +1219,7 @@ mod tests {
             fail_send: true,
             ..FakeLog::default()
         }));
-        let factory = Arc::new(FakeFactory {
-            log: Arc::clone(&log),
-            opens: AtomicUsize::new(0),
-        });
+        let factory = FakeFactory::new(Arc::clone(&log));
         let sink = plugin(KafkaSinkFormat::Json, factory);
         let refs = vec![wal_ref("public.orders")];
         let ctx = write_ctx("wal-commit-2", "public.orders", &refs, None);
@@ -1209,10 +1235,7 @@ mod tests {
     #[tokio::test]
     async fn missing_compaction_id_fails_closed() {
         let log = Arc::new(Mutex::new(FakeLog::default()));
-        let factory = Arc::new(FakeFactory {
-            log,
-            opens: AtomicUsize::new(0),
-        });
+        let factory = FakeFactory::new(log);
         let sink = plugin(KafkaSinkFormat::Json, factory);
         let refs = vec![wal_ref("public.orders")];
         let mut ctx = write_ctx("idem", "public.orders", &refs, None);
@@ -1224,10 +1247,7 @@ mod tests {
     #[tokio::test]
     async fn empty_namespace_fails_closed() {
         let log = Arc::new(Mutex::new(FakeLog::default()));
-        let factory = Arc::new(FakeFactory {
-            log,
-            opens: AtomicUsize::new(0),
-        });
+        let factory = FakeFactory::new(log);
         let sink = plugin(KafkaSinkFormat::Json, factory);
         let refs = vec![wal_ref("")];
         let ctx = write_ctx("c", "", &refs, None);
@@ -1238,10 +1258,7 @@ mod tests {
     #[tokio::test]
     async fn producer_pool_reuses_table_and_evicts_idle_lru() {
         let log = Arc::new(Mutex::new(FakeLog::default()));
-        let factory = Arc::new(FakeFactory {
-            log: Arc::clone(&log),
-            opens: AtomicUsize::new(0),
-        });
+        let factory = FakeFactory::new(Arc::clone(&log));
         let sink = plugin(KafkaSinkFormat::Json, factory.clone());
         for i in 0..MAX_PRODUCERS {
             let ns = format!("public.t{i}");
@@ -1262,6 +1279,64 @@ mod tests {
         let ctx = write_ctx("c3", ns, &refs, None);
         sink.sync_with_context(stream(&[1]), ctx).await.unwrap();
         assert_eq!(factory.opens.load(Ordering::SeqCst), MAX_PRODUCERS + 1);
+    }
+
+    #[tokio::test]
+    async fn producer_pool_single_flights_open_per_table() {
+        let hold = Arc::new(tokio::sync::Mutex::new(()));
+        let gate = hold.lock().await;
+        let factory = Arc::new(FakeFactory {
+            log: Arc::new(Mutex::new(FakeLog::default())),
+            opens: AtomicUsize::new(0),
+            open_hold: Some(Arc::clone(&hold)),
+        });
+        let sink = Arc::new(plugin(KafkaSinkFormat::Json, factory.clone()));
+        let barrier = Arc::new(tokio::sync::Barrier::new(MAX_PRODUCERS + 1));
+        let mut tasks = Vec::with_capacity(MAX_PRODUCERS);
+        for i in 0..MAX_PRODUCERS {
+            let sink = Arc::clone(&sink);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let compaction_id = format!("c{i}");
+                let refs = vec![wal_ref("public.lineitem")];
+                let ctx = write_ctx(&compaction_id, "public.lineitem", &refs, None);
+                sink.sync_with_context(stream(&[i as i64]), ctx).await
+            }));
+        }
+        barrier.wait().await;
+        while factory.opens.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            factory.opens.load(Ordering::SeqCst),
+            1,
+            "concurrent compact sessions must not init_transactions twice on skippr.{{buffer}}.{{table}}"
+        );
+        drop(gate);
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(factory.opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn transactional_id_is_one_per_table() {
+        assert_eq!(
+            transactional_id("output", "postgres_lineitem"),
+            "skippr.output.postgres_lineitem"
+        );
+        assert_eq!(
+            transactional_id("output", "public.orders"),
+            "skippr.output.public.orders"
+        );
+        assert_ne!(
+            transactional_id("output", "lineitem"),
+            transactional_id("output", "orders")
+        );
     }
 
     #[test]
