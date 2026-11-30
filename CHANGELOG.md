@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [16.0.14] - 2026-11-30
+
+### Fixed
+
+- MySQL CDC SkipprLake e2e queries `mysql_orders` (the `mysql.<table>` namespace). Schema-evolution e2e treats store `decimal` as Iceberg `DECIMAL`.
+
 ## [16.0.13] - 2026-11-30
 
 ### Added

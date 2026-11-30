@@ -146,6 +146,7 @@ runs:
             "boolean": ("BOOLEAN",),
             "timestamp": ("TIMESTAMP",),
             "date": ("DATE", "TIMESTAMP"),
+            "decimal": ("DECIMAL",),
         }
         skippr_type = fields["firmware_revision"]
         lake_type = lake["firmware_revision"].upper()

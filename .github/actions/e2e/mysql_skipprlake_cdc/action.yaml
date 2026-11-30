@@ -140,24 +140,24 @@ runs:
           | python3 -c 'import json,sys; d=next(json.loads(l) for l in reversed(sys.stdin.read().splitlines()) if l.strip().startswith("{") and "\"rows\"" in l); print(json.dumps(d["rows"]))'
         }
         run_once
-        test "$(query_plain 'SELECT count(*) FROM mysql_skipprlake_cdc.orders')" = '[["2"]]' \
-          -o "$(query_plain 'SELECT count(*) FROM mysql_skipprlake_cdc.orders')" = '[[2]]'
+        test "$(query_plain 'SELECT count(*) FROM mysql_skipprlake_cdc.mysql_orders')" = '[["2"]]' \
+          -o "$(query_plain 'SELECT count(*) FROM mysql_skipprlake_cdc.mysql_orders')" = '[[2]]'
         docker exec skippr-mysql-cdc mysql -uroot -pmysql skippr_cdc -e \
           "INSERT INTO orders (id, name, amount) VALUES (3, 'gamma', 30);"
         run_once
         docker exec skippr-mysql-cdc mysql -uroot -pmysql skippr_cdc -e \
           "UPDATE orders SET name = 'alpha-prime' WHERE id = 1;"
         run_once
-        name="$(query_plain "SELECT name FROM mysql_skipprlake_cdc.orders WHERE id = 1")"
+        name="$(query_plain "SELECT name FROM mysql_skipprlake_cdc.mysql_orders WHERE id = 1")"
         echo "query name=${name}"
         echo "${name}" | grep -q 'alpha-prime'
         docker exec skippr-mysql-cdc mysql -uroot -pmysql skippr_cdc -e \
           "DELETE FROM orders WHERE id = 2;"
         run_once
-        deleted="$(query_plain "SELECT count(*) FROM mysql_skipprlake_cdc.orders WHERE id = 2")"
+        deleted="$(query_plain "SELECT count(*) FROM mysql_skipprlake_cdc.mysql_orders WHERE id = 2")"
         echo "deleted=${deleted}"
         test "${deleted}" = '[["0"]]' -o "${deleted}" = '[[0]]'
-        scan="${work}/warehouse/bronze/orders"
+        scan="${work}/warehouse/bronze/mysql_orders"
         count="$(duckdb -csv -c "SET unsafe_enable_version_guessing=true; INSTALL iceberg; LOAD iceberg; SELECT count(DISTINCT id) FROM iceberg_scan('${scan}');")"
         gone="$(duckdb -csv -c "SET unsafe_enable_version_guessing=true; INSTALL iceberg; LOAD iceberg; SELECT count(*) FROM iceberg_scan('${scan}') WHERE id = 2;")"
         updated="$(duckdb -csv -c "SET unsafe_enable_version_guessing=true; INSTALL iceberg; LOAD iceberg; SELECT name FROM iceberg_scan('${scan}') WHERE id = 1 ORDER BY _skippr_order_token DESC LIMIT 1;")"

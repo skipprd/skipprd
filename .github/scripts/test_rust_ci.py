@@ -317,6 +317,9 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("binlog-row-image=FULL", mysql_cdc)
         self.assertIn("UPDATE orders SET name = 'alpha-prime'", mysql_cdc)
         self.assertIn("DELETE FROM orders WHERE id = 2", mysql_cdc)
+        self.assertIn("mysql_skipprlake_cdc.mysql_orders", mysql_cdc)
+        self.assertIn("bronze/mysql_orders", mysql_cdc)
+        self.assertNotIn("mysql_skipprlake_cdc.orders", mysql_cdc)
         self.assertIn("-p 3307:3306", mysql_cdc)
         self.assertIn("skippr-plugin-data-source-mysql", mysql_cdc)
         self.assertIn("mysql -uroot -pmysql -e 'SELECT 1'", mysql_cdc)
@@ -355,6 +358,7 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("unsafe_enable_version_guessing", evolve)
         self.assertIn("firmware_revision IS NOT NULL", evolve)
         self.assertNotIn("firmware_revision_decimal", evolve)
+        self.assertIn('"decimal": ("DECIMAL",)', evolve)
         self.assertIn("metadata show --pipeline bike_hire_evolve", evolve)
         self.assertIn("published store field", evolve)
         alter = (
