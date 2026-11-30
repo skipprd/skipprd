@@ -189,7 +189,7 @@ skipprd sync --pipeline app_db --once --log
 | `user` | string | `postgres` | Role to connect as. |
 | `password` | `${ENV}` reference | empty | Password for `user`. Must be an environment reference such as `${POSTGRES_PASSWORD}`. |
 | `database` | string | none | Database to read. Set it unless you use `connection_string`. |
-| `connection_string` | `${ENV}` reference | none | Full connection string, either `host=... port=... user=... password=... dbname=...` or a `postgresql://user:pass@host:5432/db` URL. Replaces the individual fields for snapshot reads only; CDC always uses them. |
+| `connection_string` | `${ENV}` reference | none | Full connection string, either `host=... port=... user=... password=... dbname=...` or a `postgresql://user:pass@host:5432/db` URL. Replaces the individual fields for snapshot reads only; CDC always uses them. A blank value is ignored; Skipprd uses `host`, `port`, `user`, and `database`. |
 | `tables` | list of strings | every table in `public` | Tables to read. Each entry is used as written in `SELECT * FROM <entry>`, so schema-qualify (`sales.orders`) and double-quote mixed-case names (`'"Orders"'`). Views work in snapshot reads. |
 | `cdc_mode` | `snapshot`, `snapshot_then_cdc`, or `cdc_only` | `snapshot` | How to read. See the introduction above. |
 | `replication_slot_name` | string | `skippr_slot` | Logical replication slot for CDC. Use a different slot for each pipeline that reads the same database. |

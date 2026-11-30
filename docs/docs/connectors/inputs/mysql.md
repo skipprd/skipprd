@@ -172,7 +172,7 @@ skipprd sync --pipeline shop_db --once --log
 
 **Tables.** The tables in `tables`, or every base table visible to the user when you omit it. Skipprd streams each table in batches of 10,000 rows and, when the table has a single integer primary key, splits that key into ranges scanned on one connection inside `START TRANSACTION WITH CONSISTENT SNAPSHOT`. A large table does not sit in memory as one `SELECT *`.
 
-**Table names.** Each source table lands in a destination table named after the table alone: `shop.customers` becomes `customers`. Skipprd lowercases names and replaces characters other than letters, digits, and `_` with `_`. Tables with the same name in different databases land in the same destination table, so list tables from one database per pipeline.
+**Table names.** Each source table lands in a destination table named `mysql.<table>`: `orders` becomes `mysql.orders`. Snapshot and binlog ingest use the same name. Skipprd lowercases names and replaces characters other than letters, digits, and `_` with `_`. Tables with the same name in different databases land in the same destination table, so list tables from one database per pipeline.
 
 **Types.** Snapshot rows are sent as Arrow IPC from MySQL's typed wire values: integers, floats, decimals, dates, timestamps, binary, and text. Change events use Arrow IPC built from the binlog row image. Run `skipprd discover` to infer column types; see [Schema discovery and evolution](/concepts/schema).
 

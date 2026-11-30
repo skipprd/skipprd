@@ -4,18 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-### Fixed
+## [16.0.13] - 2026-11-30
 
-- Ingest schema evolution persists the Skippr Store schema family before dest Arrow is installed, so compact and the data sink publish that same backward-compatible schema. `updated_schema` is `SchemaUpdate::{Unchanged, Evolved}`. A failed commit does not install dest Arrow. The S3 schema-evolution e2e checks the committed `firmware_revision` type against the SkipprLake column.
+### Added
 
-## [16.0.13] - 2026-11-24
+- Kafka destination. Each WAL commit is one Kafka transaction (`transactional.id` `skippr.{sink}.{table}`). Formats are JSON, Avro, Debezium JSON, and Debezium Avro. Concurrent compact shares that producer so a second `init_transactions` cannot fence the id.
 
 ### Changed
 
 - Runtime protocol 29. `identity_date_columns` on `RuntimeOutputLayout` is a bincode field; protocol 28 plugins cannot decode a 16.0.12+ host. CDN plugin crate patches bump so version paths stay immutable.
+- MySQL snapshot and binlog namespaces are `mysql.<table>` (`orders` → `mysql.orders`).
+- Flatten dest names follow nested source paths (`detail.jobsite_code` → `detail_jobsite_code`). Dest names are not persisted as source keys.
+- Postgres CDC creates the logical slot with `pg_create_logical_replication_slot` on a normal connection.
 
 ### Fixed
 
+- Ingest schema evolution persists the Skippr Store schema family before dest Arrow is installed, so compact and the data sink publish that same backward-compatible schema. `updated_schema` is `SchemaUpdate::{Unchanged, Evolved}`. A failed commit does not install dest Arrow. The S3 schema-evolution e2e checks the committed `firmware_revision` type against the SkipprLake column.
+- Kafka dest creates the topic before looking up partitions. A one-broker cluster can commit transactions. File-to-Kafka WAL event time comes from `occurred_at`; Kafka dest WAL time is stamped by day.
+- Postgres and MySQL CDC idle only on row mutations, so `sync --once` can return (heartbeats do not reset idle).
+- A blank Postgres `connection_string` falls through to `host` / `port` / `user` / `database`.
 - MySQL CDC e2e waits for five consecutive `SELECT 1` successes so container init restart cannot look ready then fail on `CREATE TABLE`.
 - Flattened schema ALTER e2e merges `detail_record_geofence_id` into `detail_geofence_id` (underscore names). Dotted SQL fail-closes on flattened pipelines.
 - DuckDB Iceberg compact drops unmanaged `_skippr_*` CDC columns instead of failing when dest schema omits them (`can_manage_skippr_columns` is false). DuckDB e2e asserts user columns, not order tokens.

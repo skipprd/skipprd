@@ -58,7 +58,7 @@ Whole numbers that look like Unix timestamps from 2010 onwards are treated as ti
 
 You do not need to re-run discover when data changes. During sync:
 
-- **A new field** is added to the schema, and Skipprd adds the column to your destination table.
+- **A new field** is added to the schema, and Skipprd adds the column to your destination table. The Skippr Store schema commits before dest Arrow is installed, so compact and the sink publish that same schema.
 - **A value that still fits the field's type** stays in the existing column. For example, a whole number or a numeric string written to a Double field lands in that field.
 - **A value of a different type on a record or map leaf** does not overwrite the existing column. Skipprd adds a sibling column named after the field and the new type, and writes the value there. If `price` is a Double and the text `"n/a"` arrives, that value lands in `price_string`.
 - **Mixed types in an array are not type-split.** If an array of scalars already has a type (for example integer) and a later value does not coerce (`[1234, "BWL"]`, `[16, 1.5]`), or if leaves inside an array of objects disagree across elements (`stages[0].rpm_min` integer vs `stages[1].rpm_min` `1.5`), the row is [deadlettered](/concepts/deadletters) with `failure_code` `ARRAY_MIXED_TYPES`. Flatten the array into fields, or send a single type. Skipprd does not create `codes_array_string` siblings or per-index leaf siblings.
@@ -104,7 +104,7 @@ pipelines:
 
 :::
 
-Flatten when your destination or BI tool handles flat columns better than structs. Decide before the first sync; changing it later produces different column names.
+Flatten names follow the nested source path: `detail.jobsite_code` becomes `detail_jobsite_code`. Those dest names are not stored as source keys. Flatten when your destination or BI tool handles flat columns better than structs. Decide before the first sync; changing it later produces different column names.
 
 `flatten_events` does not make mixed types inside arrays legal. Flattened array-of-object columns still share one element type (the first element). A later slot with a different leaf type is `ARRAY_MIXED_TYPES`, not a new sibling column.
 

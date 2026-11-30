@@ -59,7 +59,7 @@ There is no Python equivalent; call the CLI from Python with `subprocess` if you
 - `name` and `field_type` are required. `type` is accepted as an alias for `field_type`.
 - `nullable` defaults to `true`.
 - A bare array of fields, without the `fields` wrapper, is also accepted. That means the `fields` array from `metadata show` can be passed straight back.
-- Only top-level fields are supported.
+- Dotted `name` values are nested source paths (`detail.jobsite_code`). Dest flatten names are not source identity.
 - `field_type` is lowercase and one of: `string`, `long` (or `bigint`), `int` (or `integer`), `short` (or `smallint`), `byte` (or `tinyint`), `double`, `float`, `decimal` (or `numeric`), `boolean`, `date`, `time`, `timestamp`, `timestamp_milli`, `binary`, `uuid`, `fixed`, `json`, `record` (or `struct`), `map`, `array`, `null`.
 
 `apply` **replaces** the namespace's whole field list. Any field you leave out of the file is removed from the saved schema, so start from `metadata show` and edit, rather than writing only the fields you want to change.
@@ -90,7 +90,7 @@ skipprd metadata show --pipeline rides
 }
 ```
 
-Namespaces and fields are sorted by name. A pipeline that has not been discovered yet returns `"namespaces": []`.
+Namespaces and fields are sorted by name. Each namespace also has `source_fields` (nested source paths) and `dest_fields` (flattened dest names). A pipeline that has not been discovered yet returns `"namespaces": []`.
 
 ### Correct a type and apply it
 
