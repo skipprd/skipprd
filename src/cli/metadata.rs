@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::discover::metadata_apply::{apply_namespace_field_rows, MetadataFieldRow};
-use crate::discover::{Metadata, PipelineMetadata};
+use crate::discover::{Metadata, OutputMetadata, PipelineMetadata};
 use crate::helpers::configuration::Config;
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
@@ -61,6 +61,8 @@ struct MetadataShowResponse {
 struct MetadataNamespaceJson {
     namespace: String,
     fields: Value,
+    source_fields: Value,
+    dest_fields: Value,
 }
 
 #[derive(Serialize)]
@@ -86,6 +88,80 @@ fn schema_fields_json(metadata: &Metadata) -> Value {
             })
         })
         .collect::<Vec<_>>())
+}
+
+fn source_tree_json(metadata: &Metadata) -> Value {
+    serde_json::json!(walk_source_fields(metadata, ""))
+}
+
+fn walk_source_fields(metadata: &Metadata, prefix: &str) -> Vec<Value> {
+    let mut keys: Vec<_> = metadata.fields.keys().cloned().collect();
+    keys.sort();
+    let mut rows = Vec::new();
+    for key in keys {
+        let Some(child) = metadata.fields.get(&key) else {
+            continue;
+        };
+        let name = if child.out_field_name.is_empty() {
+            key.clone()
+        } else {
+            child.out_field_name.clone()
+        };
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        let field_type = child.determined_type.as_str().to_string();
+        rows.push(serde_json::json!({
+            "name": path,
+            "source_field_name": child.source_field_name,
+            "out_field_name": child.out_field_name,
+            "field_type": field_type,
+            "nullable": child.nullable
+        }));
+        if !child.fields.is_empty() {
+            rows.extend(walk_source_fields(child, &path));
+        }
+    }
+    rows
+}
+
+fn dest_fields_json(pipeline: &PipelineMetadata, namespace: &str) -> Value {
+    let Ok(output) = pipeline.output_metadata(namespace) else {
+        return serde_json::json!([]);
+    };
+    let mut fields = Vec::new();
+    collect_dest_fields(&output, "", &mut fields);
+    fields.sort_by(|a, b| {
+        a.get("name")
+            .and_then(Value::as_str)
+            .cmp(&b.get("name").and_then(Value::as_str))
+    });
+    serde_json::json!(fields)
+}
+
+fn collect_dest_fields(output: &OutputMetadata, prefix: &str, fields: &mut Vec<Value>) {
+    for (key, field) in output.child_fields() {
+        let name = if field.out_field_name().is_empty() {
+            key.clone()
+        } else {
+            field.out_field_name().to_string()
+        };
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        fields.push(serde_json::json!({
+            "name": path,
+            "field_type": field.determined_type().as_str(),
+            "nullable": field.nullable()
+        }));
+        if field.child_fields().next().is_some() {
+            collect_dest_fields(field, &path, fields);
+        }
+    }
 }
 
 fn emit_metadata_json<T: Serialize>(value: &T) {
@@ -179,6 +255,8 @@ fn metadata_show_ok(pipeline_metadata: &PipelineMetadata) -> MetadataShowRespons
         .map(|(namespace, metadata)| MetadataNamespaceJson {
             namespace: namespace.clone(),
             fields: schema_fields_json(metadata),
+            source_fields: source_tree_json(metadata),
+            dest_fields: dest_fields_json(pipeline_metadata, namespace),
         })
         .collect();
     namespaces.sort_by(|a, b| a.namespace.cmp(&b.namespace));
@@ -233,5 +311,49 @@ pub fn pipeline_for_action(action: &MetadataAction) -> &str {
     match action {
         MetadataAction::Show(args) => args.pipeline.as_str(),
         MetadataAction::Apply(args) => args.pipeline.as_str(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discover::{Metadata, PipelineMetadata, SkipprDataType};
+    use crate::helpers::configuration::Config;
+
+    #[test]
+    fn show_includes_nested_source_tree_and_dest_fold() {
+        let mut pipeline = PipelineMetadata::new(&Config::new());
+        pipeline.flattened = true;
+        let mut root = Metadata::new_with_type(SkipprDataType::Record, "orders");
+        let mut detail = Metadata::new_with_type(SkipprDataType::Record, "detail");
+        detail.set_field(
+            "jobsite_code",
+            Metadata::new_with_type(SkipprDataType::String, "jobsite_code"),
+        );
+        root.set_field("detail", detail);
+        pipeline.metadata.insert("orders".into(), root);
+        let show = metadata_show_ok(&pipeline);
+        let ns = &show.namespaces[0];
+        let source = ns.source_fields.as_array().expect("source_fields");
+        assert!(
+            source
+                .iter()
+                .any(|field| field["name"] == "detail.jobsite_code"),
+            "{source:?}"
+        );
+        let fields = ns.fields.as_array().expect("fields");
+        assert!(
+            fields
+                .iter()
+                .any(|field| field["name"] == "detail.jobsite_code"),
+            "{fields:?}"
+        );
+        let dest = ns.dest_fields.as_array().expect("dest_fields");
+        assert!(
+            dest.iter().any(|field| {
+                field["name"] == "detail_jobsite_code" && field["field_type"] == "string"
+            }),
+            "{dest:?}"
+        );
     }
 }

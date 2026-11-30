@@ -1476,35 +1476,50 @@ fn map_destination_type_to_skippr(type_str: &str) -> SkipprDataType {
 }
 
 fn show_pipeline_fields(output: &OutputMetadata) -> Vec<serde_json::Value> {
-    output
-        .child_fields()
-        .map(|(key, field)| {
-            let name = if field.out_field_name().is_empty() {
-                key.clone()
-            } else {
-                field.out_field_name().to_string()
-            };
-            let source_field_name = if field.source_field_name().is_empty() {
-                key.clone()
-            } else {
-                field.source_field_name().to_string()
-            };
-            let type_name = if field.determined_type() == &SkipprDataType::Unknown {
-                "Unknown".to_string()
-            } else {
-                field.determined_type().as_str().to_string()
-            };
-            serde_json::json!({
-                "name": name,
-                "out_field_name": name,
-                "source_field_name": source_field_name,
-                "type": type_name,
-                "nullable": field.nullable(),
-                "field_id": field.field_id(),
-                "lineage_id": field.lineage_id(),
-            })
-        })
-        .collect()
+    let mut fields = Vec::new();
+    collect_show_pipeline_fields(output, "", &mut fields);
+    fields
+}
+
+fn collect_show_pipeline_fields(
+    output: &OutputMetadata,
+    prefix: &str,
+    fields: &mut Vec<serde_json::Value>,
+) {
+    for (key, field) in output.child_fields() {
+        let name = if field.out_field_name().is_empty() {
+            key.clone()
+        } else {
+            field.out_field_name().to_string()
+        };
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        let source_field_name = if field.source_field_name().is_empty() {
+            key.clone()
+        } else {
+            field.source_field_name().to_string()
+        };
+        let type_name = if field.determined_type() == &SkipprDataType::Unknown {
+            "Unknown".to_string()
+        } else {
+            field.determined_type().as_str().to_string()
+        };
+        fields.push(serde_json::json!({
+            "name": path,
+            "out_field_name": name,
+            "source_field_name": source_field_name,
+            "type": type_name,
+            "nullable": field.nullable(),
+            "field_id": field.field_id(),
+            "lineage_id": field.lineage_id(),
+        }));
+        if field.child_fields().next().is_some() {
+            collect_show_pipeline_fields(field, &path, fields);
+        }
+    }
 }
 
 async fn show_pipeline(config: &Config, pipeline_name: &str) {

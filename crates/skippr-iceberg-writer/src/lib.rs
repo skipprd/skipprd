@@ -5312,11 +5312,18 @@ fn field_to_nested_field(
 }
 
 fn iceberg_date_field_names(metadata: &OutputMetadata) -> HashSet<String> {
-    metadata
-        .child_fields()
-        .filter(|(_, child)| *child.determined_type() == SkipprDataType::Date)
-        .map(|(_, child)| child.out_field_name().to_string())
-        .collect()
+    let mut names = HashSet::new();
+    collect_iceberg_date_field_names(metadata, &mut names);
+    names
+}
+
+fn collect_iceberg_date_field_names(metadata: &OutputMetadata, names: &mut HashSet<String>) {
+    for (_, child) in metadata.child_fields() {
+        if *child.determined_type() == SkipprDataType::Date {
+            names.insert(child.out_field_name().to_string());
+        }
+        collect_iceberg_date_field_names(child, names);
+    }
 }
 
 fn primitive_type_for_skippr(value: &SkipprDataType) -> io::Result<Type> {

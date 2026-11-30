@@ -28,7 +28,7 @@ pub static DEFAULT_NESTED_MESSAGE: Lazy<Arc<DashMap<String, Arc<Value>>>> =
 
 pub fn create_default_nested_message(metadata: &HashMap<String, Metadata>) -> Value {
     let mut message = Value::Object(Map::new());
-    for (field, meta_data) in metadata {
+    for (_field, meta_data) in metadata {
         if meta_data.enabled {
             if meta_data.fields.is_empty() {
                 message[meta_data.out_field_name.clone()] =
@@ -49,12 +49,8 @@ pub fn create_default_nested_message(metadata: &HashMap<String, Metadata>) -> Va
             } else if meta_data.determined_type == SkipprDataType::Map {
                 message[meta_data.out_field_name.clone()] = Value::Object(Map::new());
             } else {
-                let mut sub_fields = Map::new();
-                sub_fields.insert(
-                    field.to_string(),
-                    create_default_nested_message(&meta_data.fields),
-                );
-                message[meta_data.out_field_name.clone()] = Value::Object(sub_fields);
+                message[meta_data.out_field_name.clone()] =
+                    create_default_nested_message(&meta_data.fields);
             }
         }
     }

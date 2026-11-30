@@ -1932,7 +1932,7 @@ mod tests_nested_ingest_evolution {
         let mut root = Metadata::new().unwrap();
         root.fields = Box::new(metadata);
         let mut flattened = crate::discover::OutputMetadata::new();
-        Metadata::flatten_metadata(&root, &mut flattened);
+        Metadata::flatten_metadata(&root, &mut flattened).unwrap();
         for (name, col) in flattened.fields.iter() {
             if name.contains("rpm_min") {
                 assert_eq!(
@@ -2143,7 +2143,7 @@ mod tests_nested_ingest_evolution {
         let mut ns_root = Metadata::new().unwrap();
         ns_root.determined_type = SkipprDataType::Record;
         ns_root.fields = fields.clone();
-        let flat = OutputMetadata::from_flatterened_metadata(&ns_root);
+        let flat = OutputMetadata::from_flatterened_metadata(&ns_root).unwrap();
         let schema = Arc::new(
             convert_skippr_to_arrow(flat.fields).expect("evolved flattened metadata must be Arrow"),
         );
@@ -2634,5 +2634,254 @@ mod test_smoke_tests {
             "leaf coerce must not emit detail_record_* keys={:?}",
             obj.keys().collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests_source_dest_fold {
+    use super::*;
+    use crate::converters::skippr_arrow::convert_skippr_to_arrow;
+    use crate::discover::{OutputMetadata, PipelineMetadata};
+    use arrow::json::ReaderBuilder;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn pin(name: &str, ty: SkipprDataType) -> Metadata {
+        Metadata::new_with_type(ty, name)
+    }
+
+    fn nested_delivery_source() -> HashMap<String, Metadata> {
+        let mut docket = pin("docket", SkipprDataType::Record);
+        docket.set_field("plant_code", pin("plant_code", SkipprDataType::String));
+        let mut detail = pin("detail", SkipprDataType::Record);
+        detail.set_field("jobsite_code", pin("jobsite_code", SkipprDataType::String));
+        detail.set_field("registration", pin("registration", SkipprDataType::String));
+        detail.set_field("start_time", pin("start_time", SkipprDataType::Timestamp));
+        detail.set_field(
+            "system_datetime_posix_utc_seconds",
+            pin(
+                "system_datetime_posix_utc_seconds",
+                SkipprDataType::Timestamp,
+            ),
+        );
+        detail.set_field("docket", docket);
+        let mut fields = HashMap::new();
+        fields.insert("detail".into(), detail);
+        fields.insert("time".into(), pin("time", SkipprDataType::Timestamp));
+        fields
+    }
+
+    fn serialize_row(
+        dest: &OutputMetadata,
+        row: &Value,
+    ) -> Result<arrow::record_batch::RecordBatch, String> {
+        let schema =
+            Arc::new(convert_skippr_to_arrow(dest.fields.clone()).map_err(|e| e.to_string())?);
+        let mut decoder = ReaderBuilder::new(schema).build_decoder().unwrap();
+        decoder
+            .serialize(&[row])
+            .map_err(|e| format!("serialize: {e}"))?;
+        decoder
+            .flush()
+            .map_err(|e| format!("flush: {e}"))?
+            .ok_or_else(|| "flush returned no batch".to_string())
+    }
+
+    #[test]
+    fn nested_json_coerces_onto_nested_source_determined_type() {
+        let mut fields = nested_delivery_source();
+        let mut updated = SchemaUpdate::Unchanged;
+        let row = ingest(
+            &Config::new(),
+            &json!({
+                "detail": {
+                    "jobsite_code": 400992762,
+                    "registration": "97AIR",
+                    "start_time": "2026-11-23T00:00:00Z",
+                    "docket": { "plant_code": 324 }
+                },
+                "time": "2026-11-24T00:31:43Z"
+            }),
+            &mut fields,
+            "order_delivery_end",
+            &mut updated,
+            true,
+        )
+        .expect("ingest");
+        assert!(
+            fields.contains_key("detail"),
+            "source identity is the nested record; keys={:?}",
+            fields.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !fields.contains_key("detail_jobsite_code"),
+            "dest flatten names must not be persisted as source keys; keys={:?}",
+            fields.keys().collect::<Vec<_>>()
+        );
+        let detail = fields.get("detail").unwrap();
+        assert_eq!(detail.determined_type, SkipprDataType::Record);
+        assert_eq!(
+            detail.fields.get("jobsite_code").unwrap().determined_type,
+            SkipprDataType::String
+        );
+        assert_eq!(
+            detail.fields.get("start_time").unwrap().determined_type,
+            SkipprDataType::Timestamp
+        );
+        assert_eq!(
+            detail
+                .fields
+                .get("docket")
+                .and_then(|docket| docket.fields.get("plant_code"))
+                .map(|plant| plant.determined_type.clone()),
+            Some(SkipprDataType::String)
+        );
+        let obj = row.as_object().unwrap();
+        assert_eq!(
+            obj.get("detail_jobsite_code").and_then(|v| v.as_str()),
+            Some("400992762")
+        );
+        assert_eq!(
+            obj.get("detail_registration").and_then(|v| v.as_str()),
+            Some("97AIR")
+        );
+        assert_eq!(
+            obj.get("detail_docket_plant_code").and_then(|v| v.as_str()),
+            Some("324")
+        );
+        assert!(!obj.keys().any(|k| k.ends_with("_string")));
+    }
+
+    #[test]
+    fn dest_fold_uses_nested_source_out_field_name_and_determined_type() {
+        let mut fields = nested_delivery_source();
+        let mut updated = SchemaUpdate::Unchanged;
+        ingest(
+            &Config::new(),
+            &json!({
+                "detail": {
+                    "jobsite_code": 400992762,
+                    "start_time": "2026-11-23T00:00:00Z",
+                    "docket": { "plant_code": "I324" }
+                }
+            }),
+            &mut fields,
+            "order_delivery_end",
+            &mut updated,
+            true,
+        )
+        .unwrap();
+        let mut root = Metadata::new_with_type(SkipprDataType::Record, "order_delivery_end");
+        root.fields = Box::new(fields);
+        let dest = OutputMetadata::from_flatterened_metadata(&root).unwrap();
+        assert_eq!(
+            dest.fields
+                .get("detail_jobsite_code")
+                .unwrap()
+                .determined_type,
+            SkipprDataType::String
+        );
+        assert_eq!(
+            dest.fields
+                .get("detail_start_time")
+                .unwrap()
+                .determined_type,
+            SkipprDataType::Timestamp
+        );
+        assert_eq!(
+            dest.fields
+                .get("detail_docket_plant_code")
+                .unwrap()
+                .determined_type,
+            SkipprDataType::String
+        );
+        assert!(!dest.fields.contains_key("detail_jobsite_code_string"));
+        assert!(!dest.fields.contains_key("detail"));
+    }
+
+    #[test]
+    fn posix_float_serializes_onto_nested_timestamp() {
+        let mut fields = nested_delivery_source();
+        let mut updated = SchemaUpdate::Unchanged;
+        let row = ingest(
+            &Config::new(),
+            &json!({
+                "detail": {
+                    "system_datetime_posix_utc_seconds": 1793714886.58285
+                }
+            }),
+            &mut fields,
+            "consistence_prediction",
+            &mut updated,
+            true,
+        )
+        .expect("posix float must coerce onto nested timestamp");
+        assert_eq!(
+            fields
+                .get("detail")
+                .and_then(|detail| detail.fields.get("system_datetime_posix_utc_seconds"))
+                .map(|field| field.determined_type.clone()),
+            Some(SkipprDataType::Timestamp)
+        );
+        let mut root = Metadata::new_with_type(SkipprDataType::Record, "consistence_prediction");
+        root.fields = Box::new(fields);
+        let dest = OutputMetadata::from_flatterened_metadata(&root).unwrap();
+        serialize_row(&dest, &row).unwrap_or_else(|err| panic!("ARROW_SERIALIZE otherwise: {err}"));
+    }
+
+    #[test]
+    fn empty_source_discovers_nested_records_from_json() {
+        let mut fields = HashMap::new();
+        let mut updated = SchemaUpdate::Unchanged;
+        ingest(
+            &Config::new(),
+            &json!({
+                "detail": {
+                    "jobsite_code": "400992762",
+                    "docket": { "plant_code": "I324" }
+                }
+            }),
+            &mut fields,
+            "order_delivery_end",
+            &mut updated,
+            true,
+        )
+        .expect("discover nested source");
+        assert!(
+            !fields.contains_key("detail_jobsite_code"),
+            "discover must not flatten dest names into source; keys={:?}",
+            fields.keys().collect::<Vec<_>>()
+        );
+        let detail = fields.get("detail").expect("nested detail record");
+        assert_eq!(detail.determined_type, SkipprDataType::Record);
+        assert!(detail.fields.contains_key("jobsite_code"));
+        let docket = detail.fields.get("docket").expect("nested docket record");
+        assert_eq!(docket.determined_type, SkipprDataType::Record);
+        assert!(docket.fields.contains_key("plant_code"));
+    }
+
+    #[test]
+    fn published_dest_is_fold_of_nested_source() {
+        let mut pipeline = PipelineMetadata::new(&Config::new());
+        pipeline.flattened = true;
+        let mut root = Metadata::new_with_type(SkipprDataType::Record, "order_delivery_end");
+        root.fields = Box::new(nested_delivery_source());
+        pipeline.metadata.insert("order_delivery_end".into(), root);
+        let dest = pipeline.output_metadata("order_delivery_end").unwrap();
+        assert_eq!(
+            dest.fields
+                .get("detail_jobsite_code")
+                .unwrap()
+                .determined_type,
+            SkipprDataType::String
+        );
+        assert_eq!(
+            dest.fields
+                .get("detail_docket_plant_code")
+                .unwrap()
+                .determined_type,
+            SkipprDataType::String
+        );
+        assert!(!dest.fields.contains_key("detail"));
     }
 }

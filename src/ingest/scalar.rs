@@ -220,9 +220,15 @@ fn coerce_timestamp(value: &Value) -> Result<Value, ScalarCoerceError> {
     if let Some(i) = value.as_i64() {
         return Ok(AnalyseSchema::coerce_to_milli_seconds(Value::from(i)));
     }
+    if value.as_f64().is_some() {
+        return Ok(AnalyseSchema::coerce_to_milli_seconds(value.clone()));
+    }
     if let Some(s) = value.as_str() {
         if let Ok(i) = s.parse::<i64>() {
             return Ok(AnalyseSchema::coerce_to_milli_seconds(Value::from(i)));
+        }
+        if let Ok(f) = s.parse::<f64>() {
+            return Ok(AnalyseSchema::coerce_to_milli_seconds(serde_json::json!(f)));
         }
         if chrono::DateTime::parse_from_rfc3339(s).is_ok()
             || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
@@ -312,5 +318,17 @@ mod tests {
             coerce_scalar(&SkipprDataType::Short, &json!(12)).unwrap(),
             json!(12)
         );
+    }
+
+    #[test]
+    fn timestamp_coerces_unix_integer_seconds() {
+        let got = coerce_scalar(&SkipprDataType::Timestamp, &json!(1793714883)).unwrap();
+        assert_eq!(got, json!(1_793_714_883_000i64));
+    }
+
+    #[test]
+    fn timestamp_coerces_unix_float_seconds() {
+        let got = coerce_scalar(&SkipprDataType::Timestamp, &json!(1793714886.58285)).unwrap();
+        assert_eq!(got, json!(1_793_714_886_583i64));
     }
 }

@@ -1,6 +1,7 @@
-//! Build namespace [`Metadata`] from flat field rows and persist via [`Config::set_metadata`].
+//! Build namespace [`Metadata`] from field rows and persist via [`Config::set_metadata`].
 //!
-//! v1 supports top-level namespace fields only (same projection as `field_details()`).
+//! Dotted `name` values are nested source paths (`detail.jobsite_code`). Dest
+//! flatten names are not source identity.
 
 use std::sync::Arc;
 
@@ -17,7 +18,40 @@ pub struct MetadataFieldRow {
     pub nullable: bool,
 }
 
-/// Build a namespace [`Metadata`] tree from flat `(name, type, nullable)` rows.
+fn set_field_at_source_path(
+    root: &mut Metadata,
+    path: &str,
+    field: Metadata,
+) -> Result<(), String> {
+    let mut parts: Vec<&str> = path.split('.').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("field name must not be empty".to_string());
+    }
+    let leaf = parts.pop().expect("checked non-empty");
+    let mut node = root;
+    for segment in parts {
+        if !node.fields.contains_key(segment) {
+            node.set_field(
+                segment,
+                Metadata::new_with_type(SkipprDataType::Record, segment),
+            );
+        }
+        node = node
+            .fields
+            .get_mut(segment)
+            .expect("just inserted or already present");
+        if node.determined_type != SkipprDataType::Record
+            && node.determined_type != SkipprDataType::Map
+        {
+            node.determined_type = SkipprDataType::Record;
+        }
+    }
+    node.set_field(leaf, field);
+    Ok(())
+}
+
+/// Build a namespace [`Metadata`] tree from `(name, type, nullable)` rows.
+/// Dotted names become nested source records.
 pub fn namespace_metadata_from_field_rows(
     config: &Config,
     fields: &[MetadataFieldRow],
@@ -30,6 +64,11 @@ pub fn namespace_metadata_from_field_rows(
         if name.is_empty() {
             return Err("field name must not be empty".to_string());
         }
+        let leaf = name
+            .rsplit('.')
+            .next()
+            .filter(|part| !part.is_empty())
+            .ok_or_else(|| "field name must not be empty".to_string())?;
         let dt = SkipprDataType::from_str(row.field_type.trim());
         if dt == SkipprDataType::Unknown {
             return Err(format!(
@@ -37,9 +76,9 @@ pub fn namespace_metadata_from_field_rows(
                 row.field_type, name
             ));
         }
-        let mut field_meta = Metadata::new_with_type(dt, name);
+        let mut field_meta = Metadata::new_with_type(dt, leaf);
         field_meta.nullable = row.nullable;
-        metadata.set_field(name, field_meta);
+        set_field_at_source_path(&mut metadata, name, field_meta)?;
     }
     metadata.finalize_field_types(config, flatten);
     Ok(metadata)
@@ -117,6 +156,28 @@ mod tests {
 
         let amount = metadata.fields.get("amount").expect("amount field");
         assert_eq!(amount.determined_type, SkipprDataType::Double);
+    }
+
+    #[test]
+    fn dotted_rows_build_nested_source() {
+        let rows = vec![MetadataFieldRow {
+            name: "detail.jobsite_code".to_string(),
+            field_type: "string".to_string(),
+            nullable: true,
+        }];
+        let metadata = namespace_metadata_from_field_rows(&Config::new(), &rows, true)
+            .expect("build nested metadata");
+        let detail = metadata.fields.get("detail").expect("nested detail");
+        assert_eq!(detail.determined_type, SkipprDataType::Record);
+        let jobsite = detail.fields.get("jobsite_code").expect("jobsite_code");
+        assert_eq!(jobsite.determined_type, SkipprDataType::String);
+        assert_eq!(jobsite.out_field_name, "jobsite_code");
+        assert!(!metadata.fields.contains_key("detail_jobsite_code"));
+        let mut details = metadata.field_details();
+        details.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(details
+            .iter()
+            .any(|(name, _, _)| name == "detail.jobsite_code"));
     }
 
     #[test]

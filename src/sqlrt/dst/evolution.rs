@@ -473,6 +473,7 @@ fn j_flatten_json_schema_names_agree_when_namespace_named() {
         .cloned()
         .collect();
     let schema_keys: std::collections::BTreeSet<_> = OutputMetadata::from_flatterened_metadata(&ns)
+        .unwrap()
         .fields
         .values()
         .map(|f| f.out_field_name.clone())
