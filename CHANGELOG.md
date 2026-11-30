@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [16.0.15] - 2026-11-30
+
+### Changed
+
+- Runtime plugin crate patches (immutable CDN version paths). 16.0.14 rebuilt binaries that did not match the 16.0.13 checksums at the same crate versions.
+
 ## [16.0.14] - 2026-11-30
 
 ### Fixed
