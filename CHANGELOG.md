@@ -12,7 +12,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- Runtime protocol 29. `identity_date_columns` on `RuntimeOutputLayout` is a bincode field; protocol 28 plugins cannot decode a 16.0.12+ host. CDN plugin crate patches bump so version paths stay immutable.
+- Runtime protocol 30. `identity_date_columns` on `RuntimeOutputLayout` is a bincode field; host Arrow IPC is split at a 4 MiB transport chunk. Protocol 28 plugins cannot decode a 16.0.13 host. CDN plugin crate patches bump so version paths stay immutable.
 - MySQL snapshot and binlog namespaces are `mysql.<table>` (`orders` → `mysql.orders`).
 - Flatten dest names follow nested source paths (`detail.jobsite_code` → `detail_jobsite_code`). Dest names are not persisted as source keys.
 - Postgres CDC creates the logical slot with `pg_create_logical_replication_slot` on a normal connection.
