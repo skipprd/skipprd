@@ -759,6 +759,9 @@ pub fn apply_alter(
                 return Ok(batch);
             };
             let target = column.name.with_leaf(to_leaf)?;
+            if target == column.name {
+                return Ok(batch);
+            }
             if resolve_name(&schema, &target)?.is_some() {
                 return Err(SchemaAlterError::ColumnExists(target.to_string()));
             }
@@ -1505,6 +1508,26 @@ mod tests {
             let twice = apply_alter(once.clone(), &alter).unwrap();
             assert_eq!(once.schema(), twice.schema(), "{op:?}");
         }
+    }
+
+    #[test]
+    fn apply_alter_identity_rename_is_noop_on_flattened_dest() {
+        let meta = trips();
+        let schema = host_arrow(&meta, FlattenMode::Flat);
+        let alter = canonicalize(
+            FlattenMode::Flat,
+            &meta,
+            &SchemaAlterOp::Rename {
+                from: "detail_truck_reg".into(),
+                to: "detail_truck_reg".into(),
+            },
+            &[],
+        )
+        .unwrap();
+        let batch = RecordBatch::new_empty(schema);
+        let out = apply_alter(batch.clone(), &alter).unwrap();
+        assert_eq!(batch.schema(), out.schema());
+        assert!(out.schema().index_of("detail_truck_reg").is_ok());
     }
 
     #[test]

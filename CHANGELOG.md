@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [16.0.16] - 2026-12-01
+
+### Fixed
+
+- Identity `RENAME COLUMN` is a no-op when replaying the alter log on ingest, so a flattened dest column like `detail_truck_reg` is not treated as a collision.
+
 ## [16.0.15] - 2026-11-30
 
 ### Changed
