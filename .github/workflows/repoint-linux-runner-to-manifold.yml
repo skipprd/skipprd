@@ -1,0 +1,73 @@
+name: repoint-linux-runner-to-manifold
+on:
+  workflow_dispatch:
+jobs:
+  repoint:
+    runs-on: [self-hosted, skippr-linux-x64-32]
+    timeout-minutes: 10
+    steps:
+      - name: Schedule runner reconfigure after this job
+        env:
+          REMOVE_TOKEN: ${{ secrets.SKIPPRD_RUNNER_REMOVE_TOKEN }}
+          REG_TOKEN: ${{ secrets.MANIFOLD_RUNNER_REG_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${REMOVE_TOKEN:?missing SKIPPRD_RUNNER_REMOVE_TOKEN}"
+          : "${REG_TOKEN:?missing MANIFOLD_RUNNER_REG_TOKEN}"
+          ROOT="$(cd "${GITHUB_WORKSPACE}/../../.." && pwd)"
+          test -x "${ROOT}/config.sh"
+          echo "runner_root=${ROOT}"
+          hostname
+          nproc || true
+          install -m 700 -d /tmp/repoint-manifold
+          umask 077
+          printf '%s' "${REMOVE_TOKEN}" > /tmp/repoint-manifold/remove.token
+          printf '%s' "${REG_TOKEN}" > /tmp/repoint-manifold/reg.token
+          python3 - "${ROOT}" <<'PY'
+          from pathlib import Path
+          import sys
+          root = sys.argv[1]
+          Path("/tmp/repoint-manifold/run.sh").write_text(
+              "#!/bin/bash\n"
+              "set -euo pipefail\n"
+              "exec >> /tmp/repoint-manifold/log 2>&1\n"
+              "echo start \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"\n"
+              "sleep 45\n"
+              f"cd {root!r}\n"
+              "if [ -x ./svc.sh ]; then\n"
+              "  ./svc.sh stop || true\n"
+              "  ./svc.sh uninstall || true\n"
+              "  sudo -n ./svc.sh stop || true\n"
+              "  sudo -n ./svc.sh uninstall || true\n"
+              "fi\n"
+              "./config.sh remove --token \"$(cat /tmp/repoint-manifold/remove.token)\" || true\n"
+              "./config.sh --unattended --url https://github.com/sounding-works/manifold --token \"$(cat /tmp/repoint-manifold/reg.token)\" --name mfd-linux-x64-32 --labels mfd-linux-x64-32 --work _work --replace\n"
+              "if [ -x ./svc.sh ]; then\n"
+              "  if ./svc.sh install && ./svc.sh start; then\n"
+              "    echo user svc started\n"
+              "  elif sudo -n ./svc.sh install && sudo -n ./svc.sh start; then\n"
+              "    echo root svc started\n"
+              "  else\n"
+              "    nohup ./run.sh >/tmp/repoint-manifold/runner.log 2>&1 &\n"
+              "    echo run.sh background pid=$!\n"
+              "  fi\n"
+              "else\n"
+              "  nohup ./run.sh >/tmp/repoint-manifold/runner.log 2>&1 &\n"
+              "fi\n"
+              "rm -f /tmp/repoint-manifold/remove.token /tmp/repoint-manifold/reg.token\n"
+              "echo done \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"\n"
+          )
+          Path("/tmp/repoint-manifold/run.sh").chmod(0o700)
+          print("wrote /tmp/repoint-manifold/run.sh")
+          PY
+          if command -v systemd-run >/dev/null 2>&1 && sudo -n systemd-run --on-active=20s --unit=repoint-manifold /tmp/repoint-manifold/run.sh; then
+            echo scheduled systemd-run
+          elif command -v systemd-run >/dev/null 2>&1 && systemd-run --user --on-active=20s --unit=repoint-manifold /tmp/repoint-manifold/run.sh; then
+            echo scheduled systemd-run-user
+          elif command -v at >/dev/null 2>&1 && echo /tmp/repoint-manifold/run.sh | at now + 1 minute; then
+            echo scheduled at
+          else
+            setsid /tmp/repoint-manifold/run.sh </dev/null >/dev/null 2>&1 &
+            disown || true
+            echo scheduled setsid
+          fi
